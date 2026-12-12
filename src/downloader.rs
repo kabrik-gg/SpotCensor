@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use id3::frame::{Picture, PictureType};
@@ -40,12 +41,24 @@ pub struct TagRequest<'a> {
     pub tag_suffix: bool,
 }
 
+/// RAII guard tracking active user-initiated foreground downloads so background prefetch yields.
+pub struct ForegroundGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for ForegroundGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Manages concurrent-safe downloading, validation, and ID3v2.3 tagging of replacement MP3s.
 pub struct Downloader {
     paths: AppPaths,
     manifest: Mutex<HashMap<String, ManifestEntry>>,
     inflight_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     agent: ureq::Agent,
+    active_foreground: AtomicUsize,
 }
 
 impl Downloader {
@@ -58,7 +71,19 @@ impl Downloader {
             manifest: Mutex::new(manifest),
             inflight_locks: Mutex::new(HashMap::new()),
             agent,
+            active_foreground: AtomicUsize::new(0),
         })
+    }
+
+    pub fn begin_foreground(&self) -> ForegroundGuard<'_> {
+        self.active_foreground.fetch_add(1, Ordering::SeqCst);
+        ForegroundGuard {
+            counter: &self.active_foreground,
+        }
+    }
+
+    pub fn has_active_foreground(&self) -> bool {
+        self.active_foreground.load(Ordering::SeqCst) > 0
     }
 
     /// Computes the local title/artist/album that will be written to ID3 tags.
@@ -222,7 +247,7 @@ impl Downloader {
 
             for (idx, url) in candidates.iter().enumerate() {
                 match self
-                    .download_bytes(url, 64 * 1024 * 1024)
+                    .download_bytes_fast(url, 64 * 1024 * 1024)
                     .and_then(|bytes| {
                         validate_mp3_magic(&bytes)?;
                         Ok(bytes)
@@ -258,10 +283,14 @@ impl Downloader {
             fs::copy(&final_path, &tmp_path)?;
         }
 
-        let cover_bytes = entry
-            .cover_url
-            .as_deref()
-            .and_then(|url| self.fetch_cover_best_effort(url));
+        let cover_bytes = if mp3_has_embedded_cover(&tmp_path) {
+            None
+        } else {
+            entry
+                .cover_url
+                .as_deref()
+                .and_then(|url| self.fetch_cover_best_effort(url))
+        };
 
         if let Err(err) = write_id3_v23(
             &tmp_path,
@@ -302,6 +331,126 @@ impl Downloader {
         })
     }
 
+    fn download_bytes_fast(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, SpotCensorError> {
+        const FIRST_CHUNK: u64 = 512 * 1024;
+        const EXTRA_WORKERS: usize = 3;
+        const MIN_PARALLEL_REMAINING: u64 = 512 * 1024;
+
+        let resp = self
+            .agent
+            .get(url)
+            .set("Range", &format!("bytes=0-{}", FIRST_CHUNK - 1))
+            .call()
+            .map_err(|e| SpotCensorError::Http(e.to_string()))?;
+
+        match resp.status() {
+            200 => {
+                let mut reader = resp.into_reader().take((max_bytes + 1) as u64);
+                let mut buf = Vec::new();
+                reader.read_to_end(&mut buf)?;
+                if buf.len() > max_bytes {
+                    return Err(SpotCensorError::InvalidAudio(
+                        "downloaded payload exceeds 64 MiB limit".to_string(),
+                    ));
+                }
+                Ok(buf)
+            }
+            206 => {
+                let total_opt = resp
+                    .header("Content-Range")
+                    .and_then(parse_content_range_total);
+                let Some(total) = total_opt else {
+                    drop(resp);
+                    return self.download_bytes(url, max_bytes);
+                };
+                if total > max_bytes as u64 {
+                    return Err(SpotCensorError::InvalidAudio(
+                        "downloaded payload exceeds 64 MiB limit".to_string(),
+                    ));
+                }
+
+                let mut chunk0 = Vec::with_capacity(FIRST_CHUNK as usize);
+                resp.into_reader()
+                    .take(FIRST_CHUNK + 1)
+                    .read_to_end(&mut chunk0)?;
+
+                let start = chunk0.len() as u64;
+                if start >= total {
+                    return Ok(chunk0);
+                }
+
+                let remaining = total - start;
+                let workers = if remaining >= MIN_PARALLEL_REMAINING {
+                    EXTRA_WORKERS
+                } else {
+                    1
+                }
+                .min(remaining as usize);
+
+                let base = remaining / (workers as u64);
+                let rem = remaining % (workers as u64);
+                let mut ranges = Vec::with_capacity(workers);
+                let mut cursor = start;
+                for idx in 0..workers {
+                    let len = base + if (idx as u64) < rem { 1 } else { 0 };
+                    let end = cursor + len - 1;
+                    ranges.push((cursor, end));
+                    cursor = end + 1;
+                }
+
+                let parts: Vec<Option<Vec<u8>>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = ranges
+                        .iter()
+                        .map(|&(s, e)| {
+                            let agent = &self.agent;
+                            scope.spawn(move || -> Option<Vec<u8>> {
+                                let expected = (e - s + 1) as usize;
+                                let r = agent
+                                    .get(url)
+                                    .set("Range", &format!("bytes={s}-{e}"))
+                                    .call()
+                                    .ok()?;
+                                if r.status() != 206 {
+                                    return None;
+                                }
+                                let mut buf = Vec::with_capacity(expected);
+                                r.into_reader()
+                                    .take((expected + 1) as u64)
+                                    .read_to_end(&mut buf)
+                                    .ok()?;
+                                if buf.len() == expected {
+                                    Some(buf)
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .collect();
+
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().ok().flatten())
+                        .collect()
+                });
+
+                if parts.iter().any(Option::is_none) {
+                    return self.download_bytes(url, max_bytes);
+                }
+
+                let mut out = Vec::with_capacity(total as usize);
+                out.extend_from_slice(&chunk0);
+                for part in parts.into_iter().flatten() {
+                    out.extend_from_slice(&part);
+                }
+                Ok(out)
+            }
+            _ => {
+                drop(resp);
+                self.download_bytes(url, max_bytes)
+            }
+        }
+    }
+
     fn download_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, SpotCensorError> {
         let resp = self
             .agent
@@ -339,6 +488,23 @@ impl Downloader {
             Some((data, mime))
         }
     }
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let total_str = header.rsplit('/').next()?.trim();
+    if total_str == "*" || total_str.is_empty() {
+        return None;
+    }
+    let total = total_str.parse::<u64>().ok()?;
+    if total == 0 {
+        None
+    } else {
+        Some(total)
+    }
+}
+
+fn mp3_has_embedded_cover(path: &Path) -> bool {
+    Tag::read_from_path(path).is_ok_and(|t| t.pictures().next().is_some())
 }
 
 fn sanitize_id(id: &str) -> String {
@@ -432,5 +598,13 @@ mod tests {
         assert_eq!(read_back.album(), Some("Magic City"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_content_range_extracts_total_length() {
+        assert_eq!(parse_content_range_total("bytes 0-524287/9106727"), Some(9_106_727));
+        assert_eq!(parse_content_range_total("bytes 0-1023/*"), None);
+        assert_eq!(parse_content_range_total("bytes 0-0/0"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
     }
 }

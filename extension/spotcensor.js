@@ -164,7 +164,7 @@
         if (typeof LocalFilesAPI.removeFolder === "function" && typeof LocalFilesAPI.addFolder === "function") {
             try {
                 await LocalFilesAPI.removeFolder({ path: targetDir });
-                await sleep(200);
+                await sleep(100);
             } catch (_) {}
             try {
                 await LocalFilesAPI.addFolder({ path: targetDir });
@@ -222,16 +222,29 @@
 
             poller = setInterval(() => {
                 void check();
-            }, 300);
+            }, 100);
 
             rescanTimer = setTimeout(() => {
                 if (!done && tracksDir) {
                     void forceLocalRescan(tracksDir);
                 }
-            }, 1200);
+            }, 600);
 
             timer = setTimeout(() => finish(null), timeoutMs);
         });
+    }
+
+    async function waitForTrackUri(expectedUri, maxWaitMs = 600) {
+        const deadline = Date.now() + maxWaitMs;
+        while (Date.now() < deadline) {
+            const curUri = Spicetify.Player.data && Spicetify.Player.data.item && Spicetify.Player.data.item.uri;
+            if (curUri === expectedUri) {
+                return true;
+            }
+            await sleep(40);
+        }
+        const curUri = Spicetify.Player.data && Spicetify.Player.data.item && Spicetify.Player.data.item.uri;
+        return curUri === expectedUri;
     }
 
     async function swapToLocalTrack(localUri) {
@@ -250,9 +263,7 @@
                 } else {
                     Spicetify.Player.next();
                 }
-                await sleep(600);
-                const curUri = Spicetify.Player.data && Spicetify.Player.data.item && Spicetify.Player.data.item.uri;
-                if (curUri === localUri) {
+                if (await waitForTrackUri(localUri, 600)) {
                     return true;
                 }
             } catch (_) {}
@@ -263,9 +274,7 @@
             try {
                 await Spicetify.addToQueue([{ uri: localUri }]);
                 Spicetify.Player.next();
-                await sleep(600);
-                const curUri = Spicetify.Player.data && Spicetify.Player.data.item && Spicetify.Player.data.item.uri;
-                if (curUri === localUri) {
+                if (await waitForTrackUri(localUri, 600)) {
                     return true;
                 }
             } catch (_) {}
@@ -275,9 +284,7 @@
         if (PlayerAPI && typeof PlayerAPI.play === "function") {
             try {
                 await PlayerAPI.play({ uri: "spotify:local-files" }, {}, { skipTo: { uri: localUri } });
-                await sleep(600);
-                const curUri = Spicetify.Player.data && Spicetify.Player.data.item && Spicetify.Player.data.item.uri;
-                if (curUri === localUri) {
+                if (await waitForTrackUri(localUri, 600)) {
                     return true;
                 }
             } catch (_) {}
@@ -286,9 +293,7 @@
         // 4. Final fallback: play local URI directly.
         if (typeof Spicetify.Player.playUri === "function") {
             await Spicetify.Player.playUri(localUri);
-            await sleep(400);
-            const curUri = Spicetify.Player.data && Spicetify.Player.data.item && Spicetify.Player.data.item.uri;
-            return curUri === localUri;
+            return waitForTrackUri(localUri, 400);
         }
         return false;
     }
@@ -319,6 +324,82 @@
         return { uri, title, artists, album, durationMs };
     }
 
+    const PREWARM_TTL_MS = 30000;
+    const prewarmedKeys = new Map();
+
+    function parseDurationMs(text) {
+        const parts = String(text || "").trim().split(":").map(Number);
+        if (parts.some((n) => !Number.isFinite(n) || n < 0)) {
+            return null;
+        }
+        if (parts.length === 2) {
+            return (parts[0] * 60 + parts[1]) * 1000;
+        }
+        if (parts.length === 3) {
+            return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
+        }
+        return null;
+    }
+
+    function extractTracklistRowMeta(rowEl) {
+        if (!rowEl || typeof rowEl.querySelector !== "function") return null;
+        const titleEl = rowEl.querySelector('[data-testid="internal-track-link"], a[href*="/track/"]');
+        const title = titleEl && titleEl.textContent ? titleEl.textContent.trim() : "";
+        if (!title) return null;
+
+        const artistSet = new Set();
+        const artistEls = rowEl.querySelectorAll('a[href*="/artist/"]');
+        for (const el of artistEls) {
+            const name = el && el.textContent ? el.textContent.trim() : "";
+            if (name) artistSet.add(name);
+        }
+        const artists = Array.from(artistSet);
+        if (artists.length === 0) return null;
+
+        let durationMs = null;
+        const timeNodes = rowEl.querySelectorAll("div, span");
+        for (const node of timeNodes) {
+            if (node.children && node.children.length > 0) continue;
+            const txt = node.textContent ? node.textContent.trim() : "";
+            if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(txt)) {
+                durationMs = parseDurationMs(txt);
+                break;
+            }
+        }
+
+        return { uri: "", title, artists, album: null, durationMs };
+    }
+
+    async function sendPrefetchBatch(items) {
+        if (!daemonOnline || !enabled || !Array.isArray(items) || items.length === 0) {
+            return;
+        }
+        const now = Date.now();
+        const fresh = [];
+        for (const item of items) {
+            if (!item || !item.title || !Array.isArray(item.artists) || item.artists.length === 0) {
+                continue;
+            }
+            const key = `${normalizeText(item.artists.join(", "))}|${normalizeText(item.title)}`;
+            const prevAt = prewarmedKeys.get(key);
+            if (prevAt && now - prevAt < PREWARM_TTL_MS) {
+                continue;
+            }
+            if (prewarmedKeys.size >= 200) {
+                const oldestKey = prewarmedKeys.keys().next().value;
+                prewarmedKeys.delete(oldestKey);
+            }
+            prewarmedKeys.set(key, now);
+            fresh.push(item);
+            if (fresh.length >= 8) break;
+        }
+        if (fresh.length > 0) {
+            try {
+                await apiPost("/api/prefetch", { tracks: fresh });
+            } catch (_) {}
+        }
+    }
+
     async function prefetchUpcoming() {
         if (!daemonOnline || !enabled) return;
         const nextTracks = Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks)
@@ -329,13 +410,37 @@
             const meta = extractTrackMeta(item);
             if (meta) {
                 batch.push(meta);
-                if (batch.length >= 2) break;
+                if (batch.length >= 6) break;
             }
         }
         if (batch.length > 0) {
-            try {
-                await apiPost("/api/prefetch", { tracks: batch });
-            } catch (_) {}
+            await sendPrefetchBatch(batch);
+        }
+    }
+
+    function prefetchVisibleTracklist() {
+        if (!daemonOnline || !enabled) return;
+        const loc = Spicetify.Platform && Spicetify.Platform.History && Spicetify.Platform.History.location;
+        const path = (loc && loc.pathname) || (window.location && window.location.pathname) || "";
+        if (
+            !path.startsWith("/playlist/") &&
+            !path.startsWith("/album/") &&
+            !path.startsWith("/collection/tracks") &&
+            !path.startsWith("/artist/")
+        ) {
+            return;
+        }
+        const rows = document.querySelectorAll('[data-testid="tracklist-row"]');
+        const batch = [];
+        for (const row of rows) {
+            const meta = extractTracklistRowMeta(row);
+            if (meta) {
+                batch.push(meta);
+                if (batch.length >= 8) break;
+            }
+        }
+        if (batch.length > 0) {
+            void sendPrefetchBatch(batch);
         }
     }
 
@@ -390,13 +495,25 @@
         }
 
         let prepRes;
-        try {
-            prepRes = await apiPost("/api/prepare", meta);
-        } catch (_) {
-            if (wasPlaying && !Spicetify.Player.isPlaying()) {
-                Spicetify.Player.play();
+        if (matchRes.alreadyCached && matchRes.localTitle && matchRes.localArtist) {
+            prepRes = {
+                matched: true,
+                ready: true,
+                ymId: matchRes.ymId,
+                localTitle: matchRes.localTitle,
+                localArtist: matchRes.localArtist,
+                localAlbum: matchRes.localAlbum,
+                alreadyCached: true,
+            };
+        } else {
+            try {
+                prepRes = await apiPost("/api/prepare", meta);
+            } catch (_) {
+                if (wasPlaying && !Spicetify.Player.isPlaying()) {
+                    Spicetify.Player.play();
+                }
+                return;
             }
-            return;
         }
 
         if (opId !== currentOpId) return;
@@ -436,6 +553,7 @@
             }
 
             extLog("info", `Local track found: ${localTrack.uri}`);
+            rememberOriginalTrackId(localTrack.uri, meta.uri, meta.title, meta.artists.join(", "));
             const swapped = await swapToLocalTrack(localTrack.uri);
             extLog(swapped ? "info" : "warn", `Swap ${swapped ? "succeeded" : "did not verify"} for ${localTrack.uri}`);
             if (wasPlaying && !Spicetify.Player.isPlaying()) {
@@ -458,6 +576,60 @@
             }
         }
     }
+
+    const ORIG_MAP_KEY = "spotcensor:origMap";
+    const localToOriginalTrackId = (() => {
+        try {
+            const raw = localStorage.getItem(ORIG_MAP_KEY);
+            const parsed = raw ? JSON.parse(raw) : null;
+            if (Array.isArray(parsed)) {
+                return new Map(parsed);
+            }
+        } catch (_) {}
+        return new Map();
+    })();
+
+    function saveOriginalMap() {
+        try {
+            localStorage.setItem(ORIG_MAP_KEY, JSON.stringify(Array.from(localToOriginalTrackId.entries())));
+        } catch (_) {}
+    }
+
+    function setOrigMapKey(key, val) {
+        if (!key || !val) return;
+        if (localToOriginalTrackId.has(key)) {
+            localToOriginalTrackId.delete(key);
+        }
+        while (localToOriginalTrackId.size >= 250) {
+            const oldest = localToOriginalTrackId.keys().next().value;
+            localToOriginalTrackId.delete(oldest);
+        }
+        localToOriginalTrackId.set(key, val);
+    }
+
+    function rememberOriginalTrackId(localUri, origUri, title, artist) {
+        if (!origUri || !origUri.startsWith("spotify:track:")) return;
+        const origId = origUri.split(":")[2] || "";
+        if (!origId) return;
+        if (localUri) {
+            setOrigMapKey(localUri, origId);
+        }
+        const metaKey = `${normalizeText(artist)}|${normalizeText(stripSuffix(title))}`;
+        if (metaKey !== "|") {
+            setOrigMapKey(metaKey, origId);
+        }
+        saveOriginalMap();
+    }
+
+    function getOriginalTrackId(localUri, title, artist) {
+        if (localUri && localToOriginalTrackId.has(localUri)) {
+            return localToOriginalTrackId.get(localUri) || "";
+        }
+        const metaKey = `${normalizeText(artist)}|${normalizeText(stripSuffix(title))}`;
+        return localToOriginalTrackId.get(metaKey) || "";
+    }
+
+    window.__spotcensorGetOriginalTrackId = getOriginalTrackId;
 
     const lyricsCache = new Map();
 
@@ -521,7 +693,7 @@
                     const meta = getCurrentPlayerMeta();
                     const res = await fetchSpotCensorLyrics(meta);
                     if (res && res.found && res.spotifyColorLyrics) {
-                        extLog("info", `Served uncensored color-lyrics for "${meta.title}" (ym:${res.ymId})`);
+                        extLog("info", `Served uncensored color-lyrics for "${meta.title}" (${res.source || "spotcensor"}:${res.ymId || "lrclib"})`);
                         return res.spotifyColorLyrics;
                     }
                 }
@@ -668,6 +840,36 @@
         Spicetify.Player.addEventListener("songchange", () => {
             void onSongChange();
         });
+
+        let navTimer = null;
+        const History = Spicetify.Platform && Spicetify.Platform.History;
+        if (History && typeof History.listen === "function") {
+            History.listen(() => {
+                if (navTimer) clearTimeout(navTimer);
+                navTimer = setTimeout(() => {
+                    prefetchVisibleTracklist();
+                }, 600);
+            });
+        }
+        setTimeout(() => {
+            prefetchVisibleTracklist();
+        }, 1000);
+
+        document.addEventListener(
+            "mousedown",
+            (e) => {
+                if (!daemonOnline || !enabled) return;
+                const row = e.target && typeof e.target.closest === "function"
+                    ? e.target.closest('[data-testid="tracklist-row"]')
+                    : null;
+                if (!row) return;
+                const meta = extractTracklistRowMeta(row);
+                if (meta) {
+                    void sendPrefetchBatch([meta]);
+                }
+            },
+            { capture: true, passive: true }
+        );
 
         setInterval(() => {
             void fetchStatus().then((st) => {

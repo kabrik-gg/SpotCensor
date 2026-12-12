@@ -1,10 +1,12 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{AppPaths, Logger};
 use crate::error::SpotCensorError;
+use crate::normalize::normalize_text;
 
 /// Single timestamped line parsed from an LRC file.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -20,6 +22,114 @@ pub struct ParsedLyrics {
     pub synced_lyrics: String,
     pub plain_lyrics: String,
     pub lines: Vec<LyricLine>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LrclibRecord {
+    #[serde(default)]
+    track_name: String,
+    #[serde(default)]
+    artist_name: String,
+    duration: Option<f64>,
+    #[serde(default)]
+    instrumental: bool,
+    synced_lyrics: Option<String>,
+    plain_lyrics: Option<String>,
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn non_empty_text(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn pick_best_lrclib_record<'a>(
+    records: &'a [LrclibRecord],
+    title: &str,
+    artists: &[String],
+    duration_ms: Option<u64>,
+) -> Option<&'a LrclibRecord> {
+    let norm_title = normalize_text(title);
+    let norm_artists: Vec<String> = artists
+        .iter()
+        .map(|a| normalize_text(a))
+        .filter(|a| !a.is_empty())
+        .collect();
+
+    let mut best: Option<(i64, &'a LrclibRecord)> = None;
+    for rec in records {
+        if rec.instrumental {
+            continue;
+        }
+        let has_synced = non_empty_text(rec.synced_lyrics.as_deref()).is_some();
+        let has_plain = non_empty_text(rec.plain_lyrics.as_deref()).is_some();
+        if !has_synced && !has_plain {
+            continue;
+        }
+
+        let mut score: i64 = if has_synced { 1000 } else { 0 };
+
+        if let (Some(dur_ms), Some(rec_dur)) = (duration_ms, rec.duration) {
+            let diff_sec = ((dur_ms as f64 / 1000.0) - rec_dur).abs();
+            if diff_sec > 15.0 {
+                continue;
+            }
+            score += (150.0 - diff_sec * 10.0) as i64;
+        }
+
+        let norm_rec_title = normalize_text(&rec.track_name);
+        if !norm_title.is_empty() && !norm_rec_title.is_empty() {
+            if norm_rec_title == norm_title {
+                score += 300;
+            } else if norm_rec_title.contains(&norm_title) || norm_title.contains(&norm_rec_title) {
+                score += 120;
+            }
+        }
+
+        let norm_rec_artist = normalize_text(&rec.artist_name);
+        if !norm_rec_artist.is_empty()
+            && norm_artists
+                .iter()
+                .any(|a| norm_rec_artist == *a || norm_rec_artist.contains(a) || a.contains(&norm_rec_artist))
+        {
+            score += 250;
+        }
+
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, rec));
+        }
+    }
+
+    best.map(|(_, rec)| rec)
+}
+
+fn write_lrc_atomic(staging_dir: &Path, final_path: &Path, text: &str) -> Result<(), SpotCensorError> {
+    let file_name = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("lyrics.lrc");
+    let tmp_path = staging_dir.join(format!("{file_name}.tmp"));
+    fs::write(&tmp_path, text.as_bytes())?;
+    if let Err(err) = fs::rename(&tmp_path, final_path) {
+        if final_path.exists() {
+            let _ = fs::remove_file(final_path);
+            fs::rename(&tmp_path, final_path)?;
+        } else {
+            return Err(SpotCensorError::Io(err));
+        }
+    }
+    Ok(())
 }
 
 /// Fetches, caches, and parses uncensored `.lrc` lyrics files.
@@ -67,6 +177,117 @@ impl LyricsProvider {
         })
     }
 
+    /// Queries `lrclib.net` (`/api/get` then `/api/search`) and caches the best `.lrc` on disk.
+    pub fn fetch_from_lrclib(
+        &self,
+        cache_key: &str,
+        title: &str,
+        artists: &[String],
+        album: Option<&str>,
+        duration_ms: Option<u64>,
+        logger: &Logger,
+    ) -> Option<ParsedLyrics> {
+        let primary_artist = artists.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
+        let trimmed_title = title.trim();
+        if trimmed_title.is_empty() {
+            return None;
+        }
+
+        let safe_key: String = cache_key
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let final_path = self.paths.lyrics_dir.join(format!("lrclib_{safe_key}.lrc"));
+
+        if let Ok(existing) = fs::read_to_string(&final_path) {
+            if !existing.trim().is_empty() {
+                let cleaned = existing.trim_start_matches('\u{feff}').to_string();
+                let (lines, plain_lyrics) = parse_lrc(&cleaned);
+                return Some(ParsedLyrics {
+                    synced_lyrics: cleaned,
+                    plain_lyrics,
+                    lines,
+                });
+            }
+        }
+
+        let mut get_url = format!(
+            "https://lrclib.net/api/get?track_name={}&artist_name={}",
+            url_encode(trimmed_title),
+            url_encode(primary_artist)
+        );
+        if let Some(alb) = album.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = write!(get_url, "&album_name={}", url_encode(alb));
+        }
+        if let Some(dur_ms) = duration_ms.filter(|&d| d > 0) {
+            let _ = write!(get_url, "&duration={}", (dur_ms + 500) / 1000);
+        }
+
+        let mut chosen_text: Option<String> = None;
+        if let Some(body) = self.fetch_lrclib_text(&get_url) {
+            if let Ok(rec) = serde_json::from_str::<LrclibRecord>(&body) {
+                if !rec.instrumental {
+                    chosen_text = non_empty_text(rec.synced_lyrics.as_deref())
+                        .or_else(|| non_empty_text(rec.plain_lyrics.as_deref()))
+                        .map(str::to_string);
+                }
+            }
+        }
+
+        if chosen_text.is_none() {
+            let search_url = format!(
+                "https://lrclib.net/api/search?track_name={}&artist_name={}",
+                url_encode(trimmed_title),
+                url_encode(primary_artist)
+            );
+            let mut records: Vec<LrclibRecord> = self
+                .fetch_lrclib_text(&search_url)
+                .and_then(|b| serde_json::from_str(&b).ok())
+                .unwrap_or_default();
+
+            if records.is_empty() {
+                let q = format!("{primary_artist} {trimmed_title}");
+                let fallback_url = format!("https://lrclib.net/api/search?q={}", url_encode(&q));
+                records = self
+                    .fetch_lrclib_text(&fallback_url)
+                    .and_then(|b| serde_json::from_str(&b).ok())
+                    .unwrap_or_default();
+            }
+
+            if let Some(best) = pick_best_lrclib_record(&records, trimmed_title, artists, duration_ms)
+            {
+                chosen_text = non_empty_text(best.synced_lyrics.as_deref())
+                    .or_else(|| non_empty_text(best.plain_lyrics.as_deref()))
+                    .map(str::to_string);
+            }
+        }
+
+        let text = chosen_text?;
+        if let Err(err) = write_lrc_atomic(&self.paths.staging_dir, &final_path, &text) {
+            logger.warn(&format!("Failed to cache LRCLIB lyrics: {err}"));
+        }
+        let cleaned = text.trim_start_matches('\u{feff}').to_string();
+        let (lines, plain_lyrics) = parse_lrc(&cleaned);
+        Some(ParsedLyrics {
+            synced_lyrics: cleaned,
+            plain_lyrics,
+            lines,
+        })
+    }
+
+    fn fetch_lrclib_text(&self, url: &str) -> Option<String> {
+        let resp = self
+            .agent
+            .get(url)
+            .set("x-user-agent", "SpotCensor/1.0")
+            .call()
+            .ok()?;
+        if resp.status() != 200 {
+            return None;
+        }
+        resp.into_string().ok()
+    }
+
     fn download_and_cache(
         &self,
         url: &str,
@@ -88,25 +309,16 @@ impl LyricsProvider {
             ));
         }
 
-        let file_name = final_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("lyrics.lrc");
-        let tmp_path = self.paths.staging_dir.join(format!("{file_name}.tmp"));
-        fs::write(&tmp_path, text.as_bytes())?;
-        if let Err(err) = fs::rename(&tmp_path, final_path) {
-            if final_path.exists() {
-                let _ = fs::remove_file(final_path);
-                fs::rename(&tmp_path, final_path)?;
-            } else {
-                return Err(SpotCensorError::Io(err));
-            }
-        }
+        write_lrc_atomic(&self.paths.staging_dir, final_path, &text)?;
         Ok(text)
     }
 
-    /// Formats `ParsedLyrics` into Spotify's `color-lyrics/v2` response shape.
-    pub fn to_spotify_color_lyrics(&self, parsed: &ParsedLyrics) -> serde_json::Value {
+    /// Formats `ParsedLyrics` into Spotify's `color-lyrics/v2` response shape with a custom provider label.
+    pub fn to_spotify_color_lyrics_with_provider(
+        &self,
+        parsed: &ParsedLyrics,
+        provider_name: &str,
+    ) -> serde_json::Value {
         let sync_type = if parsed.lines.is_empty() {
             "UNSYNCED"
         } else {
@@ -146,7 +358,7 @@ impl LyricsProvider {
                 "syncType": sync_type,
                 "lines": lines_json,
                 "provider": "SpotCensor",
-                "providerDisplayName": "SpotCensor (FkCensorData)",
+                "providerDisplayName": provider_name,
                 "language": "ru",
                 "isRtlLanguage": false,
                 "isFullscreen": false
@@ -289,12 +501,63 @@ mod tests {
             plain_lyrics: plain,
             lines,
         };
-        let color = provider.to_spotify_color_lyrics(&parsed);
+        let color = provider.to_spotify_color_lyrics_with_provider(&parsed, "SpotCensor (FkCensorData)");
         assert_eq!(color["lyrics"]["syncType"], "LINE_SYNCED");
         assert_eq!(color["lyrics"]["lines"][0]["startTimeMs"], "26050");
         assert_eq!(
             color["lyrics"]["lines"][0]["words"],
             "Всё, что мы любим — секс, наркотики"
+        );
+    }
+
+    #[test]
+    fn url_encodes_cyrillic_and_spaces_for_lrclib() {
+        assert_eq!(url_encode("Trap Luv"), "Trap%20Luv");
+        assert_eq!(
+            url_encode("Безумие"),
+            "%D0%91%D0%B5%D0%B7%D1%83%D0%BC%D0%B8%D0%B5"
+        );
+    }
+
+    #[test]
+    fn picks_synced_closest_duration_lrclib_record() {
+        let records = vec![
+            LrclibRecord {
+                track_name: "Trap Luv".to_string(),
+                artist_name: "Big Baby Tape".to_string(),
+                duration: Some(135.0),
+                instrumental: false,
+                synced_lyrics: None,
+                plain_lyrics: Some("plain only".to_string()),
+            },
+            LrclibRecord {
+                track_name: "Trap Luv".to_string(),
+                artist_name: "Big Baby Tape".to_string(),
+                duration: Some(136.0),
+                instrumental: false,
+                synced_lyrics: Some("[00:10.00] synced line".to_string()),
+                plain_lyrics: Some("synced line".to_string()),
+            },
+            LrclibRecord {
+                track_name: "Trap Luv (Live)".to_string(),
+                artist_name: "Big Baby Tape".to_string(),
+                duration: Some(200.0),
+                instrumental: false,
+                synced_lyrics: Some("[00:10.00] live".to_string()),
+                plain_lyrics: None,
+            },
+        ];
+
+        let picked = pick_best_lrclib_record(
+            &records,
+            "Trap Luv",
+            &["Big Baby Tape".to_string()],
+            Some(135_000),
+        )
+        .expect("picked record");
+        assert_eq!(
+            picked.synced_lyrics.as_deref(),
+            Some("[00:10.00] synced line")
         );
     }
 }

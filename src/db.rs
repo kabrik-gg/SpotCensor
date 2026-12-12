@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -492,6 +493,58 @@ pub fn extract_host(url: &str) -> Option<String> {
     }
 }
 
+const JSDELIVR_MIRROR_HOSTS: &[&str] = &[
+    "gcore.jsdelivr.net",
+    "fastly.jsdelivr.net",
+    "cdn.jsdelivr.net",
+];
+
+/// Converts a `raw.githubusercontent.com` URL into fast jsDelivr CDN mirror URLs.
+pub fn github_raw_to_jsdelivr_mirrors(url: &str) -> Vec<String> {
+    let (base, query) = match url.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (url, None),
+    };
+    let Some((scheme, after_scheme)) = base.split_once("://") else {
+        return Vec::new();
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return Vec::new();
+    }
+    let Some((host, path)) = after_scheme.split_once('/') else {
+        return Vec::new();
+    };
+    if !host.eq_ignore_ascii_case("raw.githubusercontent.com") {
+        return Vec::new();
+    }
+
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 4 {
+        return Vec::new();
+    }
+    let owner = segs[0];
+    let repo = segs[1];
+    let (branch, file_path) =
+        if segs.get(2) == Some(&"refs") && segs.get(3) == Some(&"heads") && segs.len() >= 6 {
+            (segs[4], segs[5..].join("/"))
+        } else {
+            (segs[2], segs[3..].join("/"))
+        };
+    if file_path.is_empty() {
+        return Vec::new();
+    }
+
+    let suffix = match query.filter(|q| !q.is_empty()) {
+        Some(q) => format!("?{q}"),
+        None => String::new(),
+    };
+
+    JSDELIVR_MIRROR_HOSTS
+        .iter()
+        .map(|cdn| format!("https://{cdn}/gh/{owner}/{repo}@{branch}/{file_path}{suffix}"))
+        .collect()
+}
+
 /// Parses either a `list_v2.json` (`sources`) or a flat `ym-liberty-db` `list.json` (`tracks`).
 pub fn parse_source_list(json_str: &str) -> Result<ParsedListV2, SpotCensorError> {
     let value: Value = serde_json::from_str(json_str)?;
@@ -616,6 +669,8 @@ fn build_entries(
 }
 
 fn probe_host_latencies(lists: &[ParsedListV2], logger: &Logger) -> HashMap<String, u64> {
+    const PROBE_BYTES: usize = 131_072;
+
     let mut sample_urls: HashMap<String, String> = HashMap::new();
     for list in lists {
         for entry in &list.audio {
@@ -623,6 +678,11 @@ fn probe_host_latencies(lists: &[ParsedListV2], logger: &Logger) -> HashMap<Stri
                 sample_urls
                     .entry(host)
                     .or_insert_with(|| entry.audio_url.clone());
+            }
+            for mirror in github_raw_to_jsdelivr_mirrors(&entry.audio_url) {
+                if let Some(host) = extract_host(&mirror) {
+                    sample_urls.entry(host).or_insert(mirror);
+                }
             }
         }
     }
@@ -643,12 +703,31 @@ fn probe_host_latencies(lists: &[ParsedListV2], logger: &Logger) -> HashMap<Stri
                 let url = url.as_str();
                 scope.spawn(move || {
                     let started = std::time::Instant::now();
-                    match agent.head(url).call() {
-                        Ok(_) | Err(ureq::Error::Status(405, _)) => {
-                            Some((host, started.elapsed().as_millis() as u64))
-                        }
-                        Err(_) => None,
+                    let resp = agent
+                        .get(url)
+                        .set("Range", &format!("bytes=0-{}", PROBE_BYTES - 1))
+                        .call()
+                        .ok()?;
+                    let mut buf = Vec::with_capacity(PROBE_BYTES);
+                    resp.into_reader()
+                        .take(PROBE_BYTES as u64)
+                        .read_to_end(&mut buf)
+                        .ok()?;
+                    if buf.len() < 1024 {
+                        return None;
                     }
+                    let valid_mp3 = buf.starts_with(b"ID3")
+                        || (buf.len() >= 2 && buf[0] == 0xFF && (buf[1] & 0xE0) == 0xE0);
+                    if !valid_mp3 {
+                        return None;
+                    }
+                    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+                    let score_ms = if buf.len() < PROBE_BYTES {
+                        elapsed_ms.saturating_mul(PROBE_BYTES as u64) / (buf.len() as u64)
+                    } else {
+                        elapsed_ms
+                    };
+                    Some((host, score_ms))
                 })
             })
             .collect();
@@ -667,7 +746,7 @@ fn probe_host_latencies(lists: &[ParsedListV2], logger: &Logger) -> HashMap<Stri
             .map(|(h, ms)| format!("{h}={ms}ms"))
             .collect::<Vec<_>>()
             .join(", ");
-        logger.info(&format!("Host latency probe: {summary}"));
+        logger.info(&format!("Host speed probe (128KB): {summary}"));
     }
 
     probed.into_iter().collect()
@@ -712,22 +791,30 @@ pub fn merge_parsed_lists_with_latency(
         let stable_duration = candidates.iter().find_map(|(_, c)| c.duration_ms);
 
         let mut seen_urls = HashSet::new();
-        let mut unique_candidates: Vec<(u64, usize, String)> = Vec::new();
+        let mut unique_candidates: Vec<(u64, usize, usize, String)> = Vec::new();
         for (source_idx, c) in candidates {
-            if seen_urls.insert(c.audio_url.clone()) {
-                let latency = extract_host(&c.audio_url)
-                    .and_then(|h| host_latency_ms.get(&h).copied())
-                    .unwrap_or(u64::MAX);
-                unique_candidates.push((latency, source_idx, c.audio_url));
+            let mirrors = github_raw_to_jsdelivr_mirrors(&c.audio_url);
+            let expanded = mirrors
+                .into_iter()
+                .enumerate()
+                .chain(std::iter::once((10usize, c.audio_url)));
+            for (mirror_rank, url) in expanded {
+                if seen_urls.insert(url.clone()) {
+                    let latency = extract_host(&url)
+                        .and_then(|h| host_latency_ms.get(&h).copied())
+                        .unwrap_or(u64::MAX);
+                    unique_candidates.push((latency, source_idx, mirror_rank, url));
+                }
             }
         }
 
-        unique_candidates.sort_by_key(|(latency, source_idx, _)| (*latency, *source_idx));
-        let mut urls_iter = unique_candidates.into_iter().map(|(_, _, u)| u);
+        unique_candidates
+            .sort_by_key(|(latency, source_idx, mirror_rank, _)| (*latency, *source_idx, *mirror_rank));
+        let mut urls_iter = unique_candidates.into_iter().map(|(_, _, _, u)| u);
         let Some(primary_url) = urls_iter.next() else {
             continue;
         };
-        let fallback_urls: Vec<String> = urls_iter.collect();
+        let fallback_urls: Vec<String> = urls_iter.take(4).collect();
 
         audio.push(ParsedAudioEntry {
             ym_id: tid,
@@ -1182,5 +1269,28 @@ mod tests {
 
         assert_eq!(merged.audio[1].ym_id, "200");
         assert!(merged.audio[1].fallback_urls.is_empty());
+    }
+
+    #[test]
+    fn github_raw_to_jsdelivr_converts_refs_heads_and_short_urls() {
+        let refs_url = "https://raw.githubusercontent.com/fcensor-data/FkCensorData_01/refs/heads/main/tracks/25168291?v=42";
+        let mirrors = github_raw_to_jsdelivr_mirrors(refs_url);
+        assert_eq!(
+            mirrors,
+            vec![
+                "https://gcore.jsdelivr.net/gh/fcensor-data/FkCensorData_01@main/tracks/25168291?v=42",
+                "https://fastly.jsdelivr.net/gh/fcensor-data/FkCensorData_01@main/tracks/25168291?v=42",
+                "https://cdn.jsdelivr.net/gh/fcensor-data/FkCensorData_01@main/tracks/25168291?v=42",
+            ]
+        );
+
+        let short_url = "https://raw.githubusercontent.com/seuyh/FckCensorDataAdditional/main/tracks/123";
+        let short_mirrors = github_raw_to_jsdelivr_mirrors(short_url);
+        assert_eq!(
+            short_mirrors[0],
+            "https://gcore.jsdelivr.net/gh/seuyh/FckCensorDataAdditional@main/tracks/123"
+        );
+
+        assert!(github_raw_to_jsdelivr_mirrors("https://huggingface.co/a/b/c").is_empty());
     }
 }

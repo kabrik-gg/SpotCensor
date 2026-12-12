@@ -1,6 +1,8 @@
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -123,17 +125,119 @@ struct PrepareResponse {
     error: Option<String>,
 }
 
+const PREFETCH_WORKERS: usize = 2;
+const PREFETCH_MAX_QUEUE: usize = 24;
+
+struct PrefetchJob {
+    entry: TrackEntry,
+    title: String,
+    artists: Vec<String>,
+    album: Option<String>,
+    tag_suffix: bool,
+}
+
+#[derive(Default)]
+struct PrefetchQueue {
+    jobs: VecDeque<PrefetchJob>,
+    queued_ids: HashSet<String>,
+}
+
+struct PrefetchPool {
+    inner: Mutex<PrefetchQueue>,
+    notify: Condvar,
+}
+
+impl PrefetchPool {
+    fn spawn(state: Arc<AppState>) -> Arc<Self> {
+        let pool = Arc::new(Self {
+            inner: Mutex::new(PrefetchQueue::default()),
+            notify: Condvar::new(),
+        });
+
+        for _ in 0..PREFETCH_WORKERS {
+            let p = Arc::clone(&pool);
+            let st = Arc::clone(&state);
+            thread::spawn(move || p.worker_loop(&st));
+        }
+
+        pool
+    }
+
+    fn enqueue(&self, job: PrefetchJob) -> bool {
+        let Ok(mut q) = self.inner.lock() else {
+            return false;
+        };
+        if q.jobs.len() >= PREFETCH_MAX_QUEUE || !q.queued_ids.insert(job.entry.ym_id.clone()) {
+            return false;
+        }
+        q.jobs.push_back(job);
+        self.notify.notify_one();
+        true
+    }
+
+    fn worker_loop(&self, state: &AppState) {
+        loop {
+            let job = {
+                let Ok(mut q) = self.inner.lock() else {
+                    return;
+                };
+                while q.jobs.is_empty() {
+                    q = match self.notify.wait(q) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+                q.jobs.pop_front()
+            };
+
+            let Some(job) = job else {
+                continue;
+            };
+
+            // Yield bandwidth to active user-triggered downloads (up to 20s).
+            let mut waited_ms = 0u64;
+            while state.downloader.has_active_foreground() && waited_ms < 20_000 {
+                thread::sleep(Duration::from_millis(50));
+                waited_ms += 50;
+            }
+
+            let req = TagRequest {
+                spotify_title: &job.title,
+                spotify_artists: &job.artists,
+                spotify_album: job.album.as_deref(),
+                tag_suffix: job.tag_suffix,
+            };
+            if let Err(err) = state.downloader.prepare(&job.entry, &req, &state.logger) {
+                state
+                    .logger
+                    .warn(&format!("Prefetch failed for {}: {err}", job.entry.ym_id));
+            } else if let Some(lrc_url) = job.entry.lyrics_url.as_deref() {
+                let _ = state
+                    .lyrics
+                    .fetch_or_cached(&job.entry.ym_id, lrc_url, &state.logger);
+            }
+
+            if let Ok(mut q) = self.inner.lock() {
+                q.queued_ids.remove(&job.entry.ym_id);
+            }
+        }
+    }
+}
+
 /// Starts the local HTTP API server on `127.0.0.1:<port>`.
 pub fn spawn_server(state: Arc<AppState>, port: u16) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     let server = Server::http(&addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
     state.logger.info(&format!("HTTP API listening on http://{addr}"));
 
+    let prefetch_pool = PrefetchPool::spawn(Arc::clone(&state));
+
     thread::spawn(move || {
         for request in server.incoming_requests() {
             let st = Arc::clone(&state);
+            let pool = Arc::clone(&prefetch_pool);
             thread::spawn(move || {
-                handle_request(request, &st);
+                handle_request(request, &st, &pool);
             });
         }
     });
@@ -192,7 +296,31 @@ fn find_match(state: &AppState, q: &TrackQuery) -> Option<TrackEntry> {
         .cloned()
 }
 
-fn handle_request(mut request: Request, state: &Arc<AppState>) {
+fn fnv1a_64_hex(s: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn send_lyrics_not_found(request: Request) {
+    send_json(
+        request,
+        200,
+        &LyricsResponse {
+            found: false,
+            source: None,
+            ym_id: None,
+            synced_lyrics: None,
+            plain_lyrics: None,
+            spotify_color_lyrics: None,
+        },
+    );
+}
+
+fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &Arc<PrefetchPool>) {
     if request.method() == &Method::Options {
         send_empty(request, 204);
         return;
@@ -246,82 +374,93 @@ fn handle_request(mut request: Request, state: &Arc<AppState>) {
             q.title = crate::normalize::strip_spotcensor_suffix(&q.title).to_string();
 
             let matched = find_match(state, &q);
-            let Some(entry) = matched else {
-                send_json(
-                    request,
-                    200,
-                    &LyricsResponse {
-                        found: false,
-                        source: None,
-                        ym_id: None,
-                        synced_lyrics: None,
-                        plain_lyrics: None,
-                        spotify_color_lyrics: None,
-                    },
-                );
-                return;
-            };
+            if let Some(ref entry) = matched {
+                if let Some(lrc_url) = entry.lyrics_url.as_deref() {
+                    match state
+                        .lyrics
+                        .fetch_or_cached(&entry.ym_id, lrc_url, &state.logger)
+                    {
+                        Ok(parsed) => {
+                            state.logger.info(&format!(
+                                "Lyrics HIT: {} - {} -> ym:{}",
+                                q.artists.join(", "),
+                                q.title,
+                                entry.ym_id
+                            ));
+                            let color = state.lyrics.to_spotify_color_lyrics_with_provider(
+                                &parsed,
+                                "SpotCensor (FkCensorData)",
+                            );
+                            send_json(
+                                request,
+                                200,
+                                &LyricsResponse {
+                                    found: true,
+                                    source: Some("fkcensor".to_string()),
+                                    ym_id: Some(entry.ym_id.clone()),
+                                    synced_lyrics: Some(parsed.synced_lyrics),
+                                    plain_lyrics: Some(parsed.plain_lyrics),
+                                    spotify_color_lyrics: Some(color),
+                                },
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            state.logger.warn(&format!(
+                                "Lyrics fetch failed for {} ({}): {err}",
+                                q.title, entry.ym_id
+                            ));
+                        }
+                    }
+                }
+            }
 
-            let Some(lrc_url) = entry.lyrics_url.as_deref() else {
-                send_json(
-                    request,
-                    200,
-                    &LyricsResponse {
-                        found: false,
-                        source: None,
-                        ym_id: None,
-                        synced_lyrics: None,
-                        plain_lyrics: None,
-                        spotify_color_lyrics: None,
-                    },
-                );
-                return;
-            };
+            if !q.title.trim().is_empty() && !q.artists.is_empty() {
+                let cache_key = matched
+                    .as_ref()
+                    .map(|e| e.ym_id.clone())
+                    .unwrap_or_else(|| {
+                        let norm_key = format!(
+                            "{}|{}",
+                            crate::normalize::normalize_text(&q.artists[0]),
+                            crate::normalize::normalize_text(&q.title)
+                        );
+                        fnv1a_64_hex(&norm_key)
+                    });
 
-            match state
-                .lyrics
-                .fetch_or_cached(&entry.ym_id, lrc_url, &state.logger)
-            {
-                Ok(parsed) => {
+                if let Some(parsed) = state.lyrics.fetch_from_lrclib(
+                    &cache_key,
+                    &q.title,
+                    &q.artists,
+                    q.album.as_deref(),
+                    q.duration_ms,
+                    &state.logger,
+                ) {
                     state.logger.info(&format!(
-                        "Lyrics HIT: {} - {} -> ym:{}",
+                        "Lyrics HIT (LRCLIB): {} - {}",
                         q.artists.join(", "),
-                        q.title,
-                        entry.ym_id
+                        q.title
                     ));
-                    let color = state.lyrics.to_spotify_color_lyrics(&parsed);
+                    let color = state
+                        .lyrics
+                        .to_spotify_color_lyrics_with_provider(&parsed, "SpotCensor (LRCLIB)");
                     send_json(
                         request,
                         200,
                         &LyricsResponse {
                             found: true,
-                            source: Some("fkcensor".to_string()),
-                            ym_id: Some(entry.ym_id),
+                            source: Some("lrclib".to_string()),
+                            ym_id: matched.map(|e| e.ym_id),
                             synced_lyrics: Some(parsed.synced_lyrics),
                             plain_lyrics: Some(parsed.plain_lyrics),
                             spotify_color_lyrics: Some(color),
                         },
                     );
-                }
-                Err(err) => {
-                    state.logger.warn(&format!(
-                        "Lyrics fetch failed for {} ({}): {err}",
-                        q.title, entry.ym_id
-                    ));
-                    send_json(
-                        request,
-                        200,
-                        &LyricsResponse {
-                            found: false,
-                            source: None,
-                            ym_id: None,
-                            synced_lyrics: None,
-                            plain_lyrics: None,
-                            spotify_color_lyrics: None,
-                        },
-                    );
+                    return;
                 }
             }
+
+            send_lyrics_not_found(request);
         }
 
         (&Method::Post, "/api/match") => {
@@ -458,6 +597,7 @@ fn handle_request(mut request: Request, state: &Arc<AppState>) {
                 tag_suffix,
             };
 
+            let _fg = state.downloader.begin_foreground();
             match state.downloader.prepare(&entry, &tag_req, &state.logger) {
                 Ok(prep) => send_json(
                     request,
@@ -509,7 +649,7 @@ fn handle_request(mut request: Request, state: &Arc<AppState>) {
 
             let tag_suffix = state.settings.read().map_or(true, |s| s.tag_suffix);
             let mut queued = 0usize;
-            for q in body.tracks.into_iter().take(2) {
+            for q in body.tracks.into_iter().take(10) {
                 if state.is_ignored(&q.uri) {
                     continue;
                 }
@@ -526,19 +666,15 @@ fn handle_request(mut request: Request, state: &Arc<AppState>) {
                     continue;
                 }
 
-                queued += 1;
-                let st = Arc::clone(state);
-                thread::spawn(move || {
-                    let req = TagRequest {
-                        spotify_title: &q.title,
-                        spotify_artists: &q.artists,
-                        spotify_album: q.album.as_deref(),
-                        tag_suffix,
-                    };
-                    if let Err(err) = st.downloader.prepare(&entry, &req, &st.logger) {
-                        st.logger.warn(&format!("Prefetch failed for {}: {err}", entry.ym_id));
-                    }
-                });
+                if prefetch_pool.enqueue(PrefetchJob {
+                    entry,
+                    title: q.title,
+                    artists: q.artists,
+                    album: q.album,
+                    tag_suffix,
+                }) {
+                    queued += 1;
+                }
             }
 
             send_json(request, 200, &serde_json::json!({ "queued": queued }));
