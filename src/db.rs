@@ -14,6 +14,7 @@ pub const DEFAULT_LIST_URLS: &[&str] = &[
     "https://raw.githubusercontent.com/fcensor-data/FkCensorData/refs/heads/main/list_v2.json",
     "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json",
     "https://raw.githubusercontent.com/seuyh/FckCensorDataAdditional/main/list_v2.json",
+    "https://raw.githubusercontent.com/gagayhhad-tech/ym-liberty-db/main/list.json",
 ];
 const YM_TRACKS_API_URL: &str = "https://api.music.yandex.net/tracks";
 const COMPAT_VERSION: &str = "2.0.0";
@@ -44,6 +45,7 @@ pub struct CachedTrackMeta {
 pub struct ParsedAudioEntry {
     pub ym_id: String,
     pub audio_url: String,
+    pub fallback_urls: Vec<String>,
     pub version: Option<String>,
     pub duration_ms: Option<u64>,
 }
@@ -361,6 +363,7 @@ pub fn parse_list_v2(json_str: &str) -> Result<ParsedListV2, SpotCensorError> {
                 audio.push(ParsedAudioEntry {
                     ym_id: track_id,
                     audio_url: full_url,
+                    fallback_urls: Vec::new(),
                     version: ver,
                     duration_ms: dur,
                 });
@@ -395,6 +398,7 @@ pub fn parse_list_v2(json_str: &str) -> Result<ParsedListV2, SpotCensorError> {
             audio.push(ParsedAudioEntry {
                 ym_id: tid,
                 audio_url: full_url,
+                fallback_urls: Vec::new(),
                 version: ver,
                 duration_ms: dur,
             });
@@ -467,6 +471,75 @@ pub fn parse_list_v2(json_str: &str) -> Result<ParsedListV2, SpotCensorError> {
     })
 }
 
+/// Extracts a normalized lowercase hostname from an HTTP/HTTPS URL.
+pub fn extract_host(url: &str) -> Option<String> {
+    let (_, after_scheme) = url.split_once("://")?;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// Parses either a `list_v2.json` (`sources`) or a flat `ym-liberty-db` `list.json` (`tracks`).
+pub fn parse_source_list(json_str: &str) -> Result<ParsedListV2, SpotCensorError> {
+    let value: Value = serde_json::from_str(json_str)?;
+    if value.get("sources").is_some() {
+        return parse_list_v2(json_str);
+    }
+
+    if let Some(tracks_obj) = value.get("tracks").and_then(Value::as_object) {
+        let mut seen = HashSet::new();
+        let mut audio = Vec::with_capacity(tracks_obj.len());
+        for (raw_id, val) in tracks_obj {
+            let tid = raw_id.trim();
+            if tid.is_empty() || !seen.insert(tid.to_string()) {
+                continue;
+            }
+            let (raw_url, ver, dur) = match val {
+                Value::String(s) => (Some(s.clone()), None, None),
+                Value::Object(obj) => (
+                    obj.get("url").and_then(value_to_string),
+                    obj.get("v").and_then(value_to_string),
+                    obj.get("durationMs").and_then(Value::as_u64),
+                ),
+                _ => (None, None, None),
+            };
+            let Some(url) = raw_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) else {
+                continue;
+            };
+            let full_url = ensure_https(&append_version_param(&url, ver.as_deref()));
+            audio.push(ParsedAudioEntry {
+                ym_id: tid.to_string(),
+                audio_url: full_url,
+                fallback_urls: Vec::new(),
+                version: ver,
+                duration_ms: dur,
+            });
+        }
+        return Ok(ParsedListV2 {
+            audio,
+            embedded_meta: HashMap::new(),
+            lyrics_urls: HashMap::new(),
+        });
+    }
+
+    Err(SpotCensorError::Http(
+        "unrecognized source list format (expected 'sources' or 'tracks')".to_string(),
+    ))
+}
+
 pub fn build_http_agent(read_timeout_secs: u64) -> Result<ureq::Agent, SpotCensorError> {
     let tls = native_tls::TlsConnector::new()
         .map_err(|e| SpotCensorError::Http(format!("tls init failed: {e}")))?;
@@ -529,6 +602,7 @@ fn build_entries(
         entries.push(TrackEntry {
             ym_id: item.ym_id.clone(),
             audio_url: item.audio_url.clone(),
+            fallback_urls: item.fallback_urls.clone(),
             version: item.version.clone(),
             title: m.title.clone(),
             artists: m.artists.clone(),
@@ -541,26 +615,134 @@ fn build_entries(
     entries
 }
 
-/// Merges multiple parsed `list_v2.json` sources while preserving earlier source priority.
-pub fn merge_parsed_lists(lists: Vec<ParsedListV2>) -> ParsedListV2 {
-    let mut merged = ParsedListV2::default();
-    let mut seen_ids = HashSet::new();
-
+fn probe_host_latencies(lists: &[ParsedListV2], logger: &Logger) -> HashMap<String, u64> {
+    let mut sample_urls: HashMap<String, String> = HashMap::new();
     for list in lists {
-        for entry in list.audio {
-            if seen_ids.insert(entry.ym_id.clone()) {
-                merged.audio.push(entry);
+        for entry in &list.audio {
+            if let Some(host) = extract_host(&entry.audio_url) {
+                sample_urls
+                    .entry(host)
+                    .or_insert_with(|| entry.audio_url.clone());
             }
         }
+    }
+    if sample_urls.is_empty() {
+        return HashMap::new();
+    }
+
+    let Ok(agent) = build_http_agent(6) else {
+        return HashMap::new();
+    };
+
+    let mut probed: Vec<(String, u64)> = thread::scope(|scope| {
+        let handles: Vec<_> = sample_urls
+            .iter()
+            .map(|(host, url)| {
+                let agent = &agent;
+                let host = host.clone();
+                let url = url.as_str();
+                scope.spawn(move || {
+                    let started = std::time::Instant::now();
+                    match agent.head(url).call() {
+                        Ok(_) | Err(ureq::Error::Status(405, _)) => {
+                            Some((host, started.elapsed().as_millis() as u64))
+                        }
+                        Err(_) => None,
+                    }
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
+
+    probed.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    if !probed.is_empty() {
+        let summary = probed
+            .iter()
+            .map(|(h, ms)| format!("{h}={ms}ms"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        logger.info(&format!("Host latency probe: {summary}"));
+    }
+
+    probed.into_iter().collect()
+}
+
+/// Merges multiple parsed track lists, deduplicating by `ym_id` and preferring the fastest healthy host.
+pub fn merge_parsed_lists_with_latency(
+    lists: Vec<ParsedListV2>,
+    host_latency_ms: &HashMap<String, u64>,
+) -> ParsedListV2 {
+    let mut id_order: Vec<String> = Vec::new();
+    let mut by_id: HashMap<String, Vec<(usize, ParsedAudioEntry)>> = HashMap::new();
+    let mut embedded_meta = HashMap::new();
+    let mut lyrics_urls = HashMap::new();
+
+    for (source_idx, list) in lists.into_iter().enumerate() {
+        for entry in list.audio {
+            if !by_id.contains_key(&entry.ym_id) {
+                id_order.push(entry.ym_id.clone());
+            }
+            by_id
+                .entry(entry.ym_id.clone())
+                .or_default()
+                .push((source_idx, entry));
+        }
         for (tid, meta) in list.embedded_meta {
-            merged.embedded_meta.entry(tid).or_insert(meta);
+            embedded_meta.entry(tid).or_insert(meta);
         }
         for (tid, url) in list.lyrics_urls {
-            merged.lyrics_urls.entry(tid).or_insert(url);
+            lyrics_urls.entry(tid).or_insert(url);
         }
     }
 
-    merged
+    let mut audio = Vec::with_capacity(id_order.len());
+    for tid in id_order {
+        let Some(candidates) = by_id.remove(&tid) else {
+            continue;
+        };
+
+        // Keep stable version/duration from highest-priority source so mirror jitter never invalidates cache.
+        let stable_version = candidates.iter().find_map(|(_, c)| c.version.clone());
+        let stable_duration = candidates.iter().find_map(|(_, c)| c.duration_ms);
+
+        let mut seen_urls = HashSet::new();
+        let mut unique_candidates: Vec<(u64, usize, String)> = Vec::new();
+        for (source_idx, c) in candidates {
+            if seen_urls.insert(c.audio_url.clone()) {
+                let latency = extract_host(&c.audio_url)
+                    .and_then(|h| host_latency_ms.get(&h).copied())
+                    .unwrap_or(u64::MAX);
+                unique_candidates.push((latency, source_idx, c.audio_url));
+            }
+        }
+
+        unique_candidates.sort_by_key(|(latency, source_idx, _)| (*latency, *source_idx));
+        let mut urls_iter = unique_candidates.into_iter().map(|(_, _, u)| u);
+        let Some(primary_url) = urls_iter.next() else {
+            continue;
+        };
+        let fallback_urls: Vec<String> = urls_iter.collect();
+
+        audio.push(ParsedAudioEntry {
+            ym_id: tid,
+            audio_url: primary_url,
+            fallback_urls,
+            version: stable_version,
+            duration_ms: stable_duration,
+        });
+    }
+
+    ParsedListV2 {
+        audio,
+        embedded_meta,
+        lyrics_urls,
+    }
 }
 
 /// Synchronizes `list_v2.json` sources and resolves missing metadata via Yandex Music API.
@@ -607,7 +789,7 @@ fn sync_database_inner(
         }
     }
 
-    logger.info(&format!("Fetching {} list_v2.json source(s)...", urls.len()));
+    logger.info(&format!("Fetching {} track list source(s)...", urls.len()));
 
     let mut parsed_lists = Vec::new();
     let mut last_fetch_err: Option<SpotCensorError> = None;
@@ -618,7 +800,7 @@ fn sync_database_inner(
             .call()
             .map_err(|e| SpotCensorError::Http(e.to_string()))
             .and_then(|r| r.into_string().map_err(|e| SpotCensorError::Http(e.to_string())))
-            .and_then(|body| parse_list_v2(&body))
+            .and_then(|body| parse_source_list(&body))
         {
             Ok(parsed_one) => {
                 logger.info(&format!(
@@ -641,7 +823,8 @@ fn sync_database_inner(
             .unwrap_or_else(|| SpotCensorError::Http("no database sources available".to_string())));
     }
 
-    let parsed = merge_parsed_lists(parsed_lists);
+    let host_latency = probe_host_latencies(&parsed_lists, logger);
+    let parsed = merge_parsed_lists_with_latency(parsed_lists, &host_latency);
     let db_count = parsed.audio.len();
     let lyrics_count = parsed.lyrics_urls.len();
     let mut cache: HashMap<String, CachedTrackMeta> = load_json_or_default(&paths.db_cache_path);
@@ -860,6 +1043,7 @@ mod tests {
             audio: vec![ParsedAudioEntry {
                 ym_id: "1".to_string(),
                 audio_url: "https://primary.example/1".to_string(),
+                fallback_urls: Vec::new(),
                 version: Some("1".to_string()),
                 duration_ms: Some(1000),
             }],
@@ -871,12 +1055,14 @@ mod tests {
                 ParsedAudioEntry {
                     ym_id: "1".to_string(),
                     audio_url: "https://secondary.example/1".to_string(),
+                    fallback_urls: Vec::new(),
                     version: Some("2".to_string()),
                     duration_ms: Some(2000),
                 },
                 ParsedAudioEntry {
                     ym_id: "2".to_string(),
                     audio_url: "https://secondary.example/2".to_string(),
+                    fallback_urls: Vec::new(),
                     version: None,
                     duration_ms: Some(3000),
                 },
@@ -885,9 +1071,116 @@ mod tests {
             lyrics_urls: HashMap::new(),
         };
 
-        let merged = merge_parsed_lists(vec![primary, secondary]);
+        let merged = merge_parsed_lists_with_latency(vec![primary, secondary], &HashMap::new());
         assert_eq!(merged.audio.len(), 2);
         assert_eq!(merged.audio[0].audio_url, "https://primary.example/1");
+        assert_eq!(
+            merged.audio[0].fallback_urls,
+            vec!["https://secondary.example/1".to_string()]
+        );
         assert_eq!(merged.audio[1].audio_url, "https://secondary.example/2");
+    }
+
+    #[test]
+    fn extract_host_parses_domain_and_strips_port_and_userinfo() {
+        assert_eq!(
+            extract_host("https://user:pass@Raw.GitHubUserContent.com:8443/a/b?v=1#x").as_deref(),
+            Some("raw.githubusercontent.com")
+        );
+        assert_eq!(
+            extract_host("https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/1.mp3")
+                .as_deref(),
+            Some("huggingface.co")
+        );
+        assert_eq!(extract_host("not-a-url"), None);
+    }
+
+    #[test]
+    fn parses_flat_list_json_format() {
+        let sample = r#"{
+          "tracks": {
+            "17198343": "https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/17198343.mp3",
+            "148716946": { "url": "raw.githubusercontent.com/Hazzz895/FckCensorData/refs/heads/main/tracks/148716946", "v": 3, "durationMs": 185000 },
+            "": "https://example.com/skip.mp3"
+          }
+        }"#;
+
+        let parsed = parse_source_list(sample).expect("parse flat list.json");
+        assert_eq!(parsed.audio.len(), 2);
+        let hf = parsed
+            .audio
+            .iter()
+            .find(|e| e.ym_id == "17198343")
+            .expect("hf entry");
+        assert_eq!(
+            hf.audio_url,
+            "https://huggingface.co/datasets/naloz/YMliberty/resolve/main/tracks/17198343.mp3"
+        );
+        let gh = parsed
+            .audio
+            .iter()
+            .find(|e| e.ym_id == "148716946")
+            .expect("gh entry");
+        assert_eq!(
+            gh.audio_url,
+            "https://raw.githubusercontent.com/Hazzz895/FckCensorData/refs/heads/main/tracks/148716946?v=3"
+        );
+        assert_eq!(gh.version.as_deref(), Some("3"));
+        assert_eq!(gh.duration_ms, Some(185000));
+    }
+
+    #[test]
+    fn merges_lists_deduplicating_and_picking_fastest_host_with_fallbacks() {
+        let primary = ParsedListV2 {
+            audio: vec![ParsedAudioEntry {
+                ym_id: "100".to_string(),
+                audio_url: "https://slow.example/tracks/100".to_string(),
+                fallback_urls: Vec::new(),
+                version: Some("v-primary".to_string()),
+                duration_ms: Some(210_000),
+            }],
+            embedded_meta: HashMap::new(),
+            lyrics_urls: HashMap::new(),
+        };
+        let secondary = ParsedListV2 {
+            audio: vec![
+                ParsedAudioEntry {
+                    ym_id: "100".to_string(),
+                    audio_url: "https://fast.example/tracks/100.mp3".to_string(),
+                    fallback_urls: Vec::new(),
+                    version: Some("v-secondary".to_string()),
+                    duration_ms: Some(999_999),
+                },
+                ParsedAudioEntry {
+                    ym_id: "200".to_string(),
+                    audio_url: "https://fast.example/tracks/200.mp3".to_string(),
+                    fallback_urls: Vec::new(),
+                    version: None,
+                    duration_ms: None,
+                },
+            ],
+            embedded_meta: HashMap::new(),
+            lyrics_urls: HashMap::new(),
+        };
+
+        let mut latencies = HashMap::new();
+        latencies.insert("slow.example".to_string(), 450);
+        latencies.insert("fast.example".to_string(), 120);
+
+        let merged = merge_parsed_lists_with_latency(vec![primary, secondary], &latencies);
+        assert_eq!(merged.audio.len(), 2);
+
+        let t100 = &merged.audio[0];
+        assert_eq!(t100.ym_id, "100");
+        assert_eq!(t100.audio_url, "https://fast.example/tracks/100.mp3");
+        assert_eq!(
+            t100.fallback_urls,
+            vec!["https://slow.example/tracks/100".to_string()]
+        );
+        assert_eq!(t100.version.as_deref(), Some("v-primary"));
+        assert_eq!(t100.duration_ms, Some(210_000));
+
+        assert_eq!(merged.audio[1].ym_id, "200");
+        assert!(merged.audio[1].fallback_urls.is_empty());
     }
 }

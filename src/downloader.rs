@@ -214,8 +214,45 @@ impl Downloader {
                 "Downloading track {} ({} - {})",
                 entry.ym_id, local_artist, local_title
             ));
-            let bytes = self.download_bytes(&entry.audio_url, 64 * 1024 * 1024)?;
-            validate_mp3_magic(&bytes)?;
+            let candidates: Vec<&str> = std::iter::once(entry.audio_url.as_str())
+                .chain(entry.fallback_urls.iter().map(String::as_str))
+                .collect();
+            let mut downloaded_bytes: Option<Vec<u8>> = None;
+            let mut last_err: Option<SpotCensorError> = None;
+
+            for (idx, url) in candidates.iter().enumerate() {
+                match self
+                    .download_bytes(url, 64 * 1024 * 1024)
+                    .and_then(|bytes| {
+                        validate_mp3_magic(&bytes)?;
+                        Ok(bytes)
+                    }) {
+                    Ok(bytes) => {
+                        downloaded_bytes = Some(bytes);
+                        break;
+                    }
+                    Err(err) => {
+                        if idx + 1 < candidates.len() {
+                            logger.warn(&format!(
+                                "Mirror #{}/{} failed for track {} ({url}): {err}; trying fallback...",
+                                idx + 1,
+                                candidates.len(),
+                                entry.ym_id
+                            ));
+                        }
+                        last_err = Some(err);
+                    }
+                }
+            }
+
+            let bytes = match downloaded_bytes {
+                Some(b) => b,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        SpotCensorError::Http("no audio URL candidates available".to_string())
+                    }));
+                }
+            };
             fs::write(&tmp_path, &bytes)?;
         } else {
             fs::copy(&final_path, &tmp_path)?;

@@ -29,6 +29,8 @@ const VERSION_TAGS: &[&str] = &[
 pub struct TrackEntry {
     pub ym_id: String,
     pub audio_url: String,
+    #[serde(default)]
+    pub fallback_urls: Vec<String>,
     pub version: Option<String>,
     pub title: String,
     pub artists: Vec<String>,
@@ -421,6 +423,7 @@ mod tests {
         TrackEntry {
             ym_id: id.to_string(),
             audio_url: format!("https://example.com/{id}"),
+            fallback_urls: Vec::new(),
             version: None,
             title: title.to_string(),
             artists: artists.iter().map(|s| (*s).to_string()).collect(),
