@@ -1,0 +1,610 @@
+use std::io::Read;
+use std::sync::Arc;
+use std::thread;
+
+use serde::{Deserialize, Serialize};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+use crate::downloader::TagRequest;
+use crate::normalize::TrackEntry;
+use crate::state::AppState;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrackQuery {
+    #[serde(default)]
+    uri: String,
+    title: String,
+    #[serde(default)]
+    artists: Vec<String>,
+    album: Option<String>,
+    duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrefetchBody {
+    #[serde(default)]
+    tracks: Vec<TrackQuery>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IgnoreBody {
+    uri: String,
+    ignore: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordBody {
+    #[serde(default)]
+    uri: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    ym_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LogBody {
+    #[serde(default)]
+    level: String,
+    message: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusResponse {
+    enabled: bool,
+    ready: bool,
+    syncing: bool,
+    db_count: usize,
+    resolved_count: usize,
+    lyrics_count: usize,
+    cached_files: usize,
+    tracks_dir: String,
+    replaced_today: u64,
+    replaced_total: u64,
+    last_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LyricsResponse {
+    found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ym_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    synced_lyrics: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plain_lyrics: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spotify_color_lyrics: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MatchResponse {
+    matched: bool,
+    ignored: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ym_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    already_cached: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_album: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrepareResponse {
+    matched: bool,
+    ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ym_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    already_cached: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Starts the local HTTP API server on `127.0.0.1:<port>`.
+pub fn spawn_server(state: Arc<AppState>, port: u16) -> Result<(), String> {
+    let addr = format!("127.0.0.1:{port}");
+    let server = Server::http(&addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
+    state.logger.info(&format!("HTTP API listening on http://{addr}"));
+
+    thread::spawn(move || {
+        for request in server.incoming_requests() {
+            let st = Arc::clone(&state);
+            thread::spawn(move || {
+                handle_request(request, &st);
+            });
+        }
+    });
+
+    Ok(())
+}
+
+fn cors_headers() -> Vec<Header> {
+    let pairs = [
+        ("Access-Control-Allow-Origin", "*"),
+        ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+        ("Access-Control-Allow-Headers", "Content-Type"),
+        ("Access-Control-Allow-Private-Network", "true"),
+        ("Cache-Control", "no-store"),
+    ];
+    pairs
+        .into_iter()
+        .filter_map(|(k, v)| Header::from_bytes(k.as_bytes(), v.as_bytes()).ok())
+        .collect()
+}
+
+fn send_json<T: Serialize>(request: Request, code: u16, payload: &T) {
+    let body = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+    let mut resp = Response::from_string(body).with_status_code(StatusCode(code));
+    if let Ok(ct) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        resp.add_header(ct);
+    }
+    for h in cors_headers() {
+        resp.add_header(h);
+    }
+    let _ = request.respond(resp);
+}
+
+fn send_empty(request: Request, code: u16) {
+    let mut resp = Response::empty(StatusCode(code));
+    for h in cors_headers() {
+        resp.add_header(h);
+    }
+    let _ = request.respond(resp);
+}
+
+fn read_json_body<T: for<'de> Deserialize<'de>>(request: &mut Request) -> Result<T, String> {
+    let mut raw = Vec::new();
+    request
+        .as_reader()
+        .take(1024 * 1024)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    serde_json::from_slice(&raw).map_err(|e| e.to_string())
+}
+
+fn find_match(state: &AppState, q: &TrackQuery) -> Option<TrackEntry> {
+    let guard = state.index.read().ok()?;
+    guard
+        .match_spotify(&q.title, &q.artists, q.album.as_deref(), q.duration_ms)
+        .cloned()
+}
+
+fn handle_request(mut request: Request, state: &Arc<AppState>) {
+    if request.method() == &Method::Options {
+        send_empty(request, 204);
+        return;
+    }
+
+    let path = request.url().split('?').next().unwrap_or("");
+    match (request.method(), path) {
+        (&Method::Get, "/api/status") => {
+            let (enabled, sync, today, total) = {
+                let enabled = state.is_enabled();
+                let sync = state
+                    .sync_status
+                    .read()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                let (today, total) = state
+                    .stats
+                    .lock()
+                    .map(|mut s| {
+                        s.roll_day();
+                        (s.replaced_today, s.replaced_total)
+                    })
+                    .unwrap_or((0, 0));
+                (enabled, sync, today, total)
+            };
+
+            let resp = StatusResponse {
+                enabled,
+                ready: sync.ready,
+                syncing: sync.syncing,
+                db_count: sync.db_count,
+                resolved_count: sync.resolved_count,
+                lyrics_count: sync.lyrics_count,
+                cached_files: state.downloader.cached_file_count(),
+                tracks_dir: state.paths.tracks_dir.to_string_lossy().into_owned(),
+                replaced_today: today,
+                replaced_total: total,
+                last_error: sync.last_error,
+            };
+            send_json(request, 200, &resp);
+        }
+
+        (&Method::Post, "/api/lyrics") => {
+            let mut q: TrackQuery = match read_json_body(&mut request) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    return;
+                }
+            };
+            q.title = crate::normalize::strip_spotcensor_suffix(&q.title).to_string();
+
+            let matched = find_match(state, &q);
+            let Some(entry) = matched else {
+                send_json(
+                    request,
+                    200,
+                    &LyricsResponse {
+                        found: false,
+                        source: None,
+                        ym_id: None,
+                        synced_lyrics: None,
+                        plain_lyrics: None,
+                        spotify_color_lyrics: None,
+                    },
+                );
+                return;
+            };
+
+            let Some(lrc_url) = entry.lyrics_url.as_deref() else {
+                send_json(
+                    request,
+                    200,
+                    &LyricsResponse {
+                        found: false,
+                        source: None,
+                        ym_id: None,
+                        synced_lyrics: None,
+                        plain_lyrics: None,
+                        spotify_color_lyrics: None,
+                    },
+                );
+                return;
+            };
+
+            match state
+                .lyrics
+                .fetch_or_cached(&entry.ym_id, lrc_url, &state.logger)
+            {
+                Ok(parsed) => {
+                    state.logger.info(&format!(
+                        "Lyrics HIT: {} - {} -> ym:{}",
+                        q.artists.join(", "),
+                        q.title,
+                        entry.ym_id
+                    ));
+                    let color = state.lyrics.to_spotify_color_lyrics(&parsed);
+                    send_json(
+                        request,
+                        200,
+                        &LyricsResponse {
+                            found: true,
+                            source: Some("fkcensor".to_string()),
+                            ym_id: Some(entry.ym_id),
+                            synced_lyrics: Some(parsed.synced_lyrics),
+                            plain_lyrics: Some(parsed.plain_lyrics),
+                            spotify_color_lyrics: Some(color),
+                        },
+                    );
+                }
+                Err(err) => {
+                    state.logger.warn(&format!(
+                        "Lyrics fetch failed for {} ({}): {err}",
+                        q.title, entry.ym_id
+                    ));
+                    send_json(
+                        request,
+                        200,
+                        &LyricsResponse {
+                            found: false,
+                            source: None,
+                            ym_id: None,
+                            synced_lyrics: None,
+                            plain_lyrics: None,
+                            spotify_color_lyrics: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        (&Method::Post, "/api/match") => {
+            let q: TrackQuery = match read_json_body(&mut request) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    return;
+                }
+            };
+
+            let ignored = state.is_ignored(&q.uri);
+            if ignored {
+                send_json(
+                    request,
+                    200,
+                    &MatchResponse {
+                        matched: false,
+                        ignored: true,
+                        ym_id: None,
+                        already_cached: None,
+                        local_title: None,
+                        local_artist: None,
+                        local_album: None,
+                    },
+                );
+                return;
+            }
+
+            let tag_suffix = state.settings.read().map_or(true, |s| s.tag_suffix);
+            let artists_str = q.artists.join(", ");
+            match find_match(state, &q) {
+                Some(entry) => {
+                    state.logger.info(&format!(
+                        "Match HIT: {artists_str} - {} -> ym:{}",
+                        q.title, entry.ym_id
+                    ));
+                    let tag_req = TagRequest {
+                        spotify_title: &q.title,
+                        spotify_artists: &q.artists,
+                        spotify_album: q.album.as_deref(),
+                        tag_suffix,
+                    };
+                    let cached = state.downloader.is_cached(&entry, &tag_req);
+                    let (local_title, local_artist, local_album) =
+                        crate::downloader::Downloader::planned_tags(&entry, &tag_req);
+                    send_json(
+                        request,
+                        200,
+                        &MatchResponse {
+                            matched: true,
+                            ignored: false,
+                            ym_id: Some(entry.ym_id),
+                            already_cached: Some(cached.is_some()),
+                            local_title: Some(local_title),
+                            local_artist: Some(local_artist),
+                            local_album: Some(local_album),
+                        },
+                    );
+                }
+                None => {
+                    state
+                        .logger
+                        .info(&format!("Match MISS: {artists_str} - {}", q.title));
+                    send_json(
+                        request,
+                        200,
+                        &MatchResponse {
+                            matched: false,
+                            ignored: false,
+                            ym_id: None,
+                            already_cached: None,
+                            local_title: None,
+                            local_artist: None,
+                            local_album: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        (&Method::Post, "/api/prepare") => {
+            let q: TrackQuery = match read_json_body(&mut request) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    return;
+                }
+            };
+
+            if state.is_ignored(&q.uri) {
+                send_json(
+                    request,
+                    200,
+                    &PrepareResponse {
+                        matched: false,
+                        ready: false,
+                        ym_id: None,
+                        local_title: None,
+                        local_artist: None,
+                        local_album: None,
+                        file_path: None,
+                        already_cached: None,
+                        error: None,
+                    },
+                );
+                return;
+            }
+
+            let Some(entry) = find_match(state, &q) else {
+                send_json(
+                    request,
+                    200,
+                    &PrepareResponse {
+                        matched: false,
+                        ready: false,
+                        ym_id: None,
+                        local_title: None,
+                        local_artist: None,
+                        local_album: None,
+                        file_path: None,
+                        already_cached: None,
+                        error: None,
+                    },
+                );
+                return;
+            };
+
+            let tag_suffix = state.settings.read().map_or(true, |s| s.tag_suffix);
+            let tag_req = TagRequest {
+                spotify_title: &q.title,
+                spotify_artists: &q.artists,
+                spotify_album: q.album.as_deref(),
+                tag_suffix,
+            };
+
+            match state.downloader.prepare(&entry, &tag_req, &state.logger) {
+                Ok(prep) => send_json(
+                    request,
+                    200,
+                    &PrepareResponse {
+                        matched: true,
+                        ready: true,
+                        ym_id: Some(prep.ym_id),
+                        local_title: Some(prep.local_title),
+                        local_artist: Some(prep.local_artist),
+                        local_album: Some(prep.local_album),
+                        file_path: Some(prep.file_path),
+                        already_cached: Some(prep.already_cached),
+                        error: None,
+                    },
+                ),
+                Err(err) => {
+                    state.logger.error(&format!(
+                        "Prepare failed for {} ({}): {err}",
+                        q.title, entry.ym_id
+                    ));
+                    send_json(
+                        request,
+                        200,
+                        &PrepareResponse {
+                            matched: true,
+                            ready: false,
+                            ym_id: Some(entry.ym_id),
+                            local_title: None,
+                            local_artist: None,
+                            local_album: None,
+                            file_path: None,
+                            already_cached: None,
+                            error: Some(err.to_string()),
+                        },
+                    );
+                }
+            }
+        }
+
+        (&Method::Post, "/api/prefetch") => {
+            let body: PrefetchBody = match read_json_body(&mut request) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    return;
+                }
+            };
+
+            let tag_suffix = state.settings.read().map_or(true, |s| s.tag_suffix);
+            let mut queued = 0usize;
+            for q in body.tracks.into_iter().take(2) {
+                if state.is_ignored(&q.uri) {
+                    continue;
+                }
+                let Some(entry) = find_match(state, &q) else {
+                    continue;
+                };
+                let tag_req = TagRequest {
+                    spotify_title: &q.title,
+                    spotify_artists: &q.artists,
+                    spotify_album: q.album.as_deref(),
+                    tag_suffix,
+                };
+                if state.downloader.is_cached(&entry, &tag_req).is_some() {
+                    continue;
+                }
+
+                queued += 1;
+                let st = Arc::clone(state);
+                thread::spawn(move || {
+                    let req = TagRequest {
+                        spotify_title: &q.title,
+                        spotify_artists: &q.artists,
+                        spotify_album: q.album.as_deref(),
+                        tag_suffix,
+                    };
+                    if let Err(err) = st.downloader.prepare(&entry, &req, &st.logger) {
+                        st.logger.warn(&format!("Prefetch failed for {}: {err}", entry.ym_id));
+                    }
+                });
+            }
+
+            send_json(request, 200, &serde_json::json!({ "queued": queued }));
+        }
+
+        (&Method::Post, "/api/ignore") => {
+            let body: IgnoreBody = match read_json_body(&mut request) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    return;
+                }
+            };
+            let ignored = state.set_ignored(&body.uri, body.ignore);
+            send_json(
+                request,
+                200,
+                &serde_json::json!({ "ok": true, "ignored": ignored }),
+            );
+        }
+
+        (&Method::Post, "/api/sync") => {
+            let started = state.trigger_sync();
+            send_json(
+                request,
+                200,
+                &serde_json::json!({ "ok": true, "started": started }),
+            );
+        }
+
+        (&Method::Post, "/api/toggle") => {
+            let enabled = state.toggle_enabled();
+            send_json(request, 200, &serde_json::json!({ "enabled": enabled }));
+        }
+
+        (&Method::Post, "/api/record") => {
+            let body: RecordBody = match read_json_body(&mut request) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    return;
+                }
+            };
+            state.record_replacement(&body.uri, &body.title, &body.artist, &body.ym_id);
+            send_json(request, 200, &serde_json::json!({ "ok": true }));
+        }
+
+        (&Method::Post, "/api/log") => {
+            let body: LogBody = match read_json_body(&mut request) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    return;
+                }
+            };
+            let msg = format!("[EXT] {}", body.message);
+            match body.level.to_ascii_lowercase().as_str() {
+                "warn" => state.logger.warn(&msg),
+                "error" => state.logger.error(&msg),
+                _ => state.logger.info(&msg),
+            }
+            send_json(request, 200, &serde_json::json!({ "ok": true }));
+        }
+
+        _ => {
+            send_json(request, 404, &serde_json::json!({ "error": "not found" }));
+        }
+    }
+}
