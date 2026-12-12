@@ -6,20 +6,18 @@ on:
       - main
     tags:
       - "v*"
-  pull_request:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   build:
+    if: github.actor == github.repository_owner
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -62,8 +60,25 @@ jobs:
           path: dist/
           retention-days: 14
 
+  release:
+    needs: build
+    if: github.actor == github.repository_owner
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download workflow artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: SpotCensor-windows-x64
+          path: dist
+
       - name: Publish GitHub Release
-        if: github.event_name != 'pull_request'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

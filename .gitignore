@@ -9,3 +9,28 @@ installer/
 *.log
 *.bak
 *.tmp
+
+# AI instructions, design drafts, prompts & agent caches
+AGENTS.md
+CLAUDE.md
+DESIGN.md
+design-tokens.json
+design/
+references/
+.agents/
+.claude/
+.cursor/
+.gemini/
+.windsurf/
+
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.db
+logs/
