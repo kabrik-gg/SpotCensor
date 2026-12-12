@@ -294,6 +294,9 @@ impl LyricsProvider {
         final_path: &Path,
         logger: &Logger,
     ) -> Result<String, SpotCensorError> {
+        if !crate::db::is_safe_public_http_url(url) {
+            return Err(SpotCensorError::Http("blocked unsafe lyrics URL".to_string()));
+        }
         logger.info(&format!("Downloading lyrics from {url}"));
         let text = self
             .agent

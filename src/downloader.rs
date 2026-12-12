@@ -17,7 +17,6 @@ use crate::normalize::TrackEntry;
 #[derive(Debug, Clone, Serialize)]
 pub struct PreparedTrack {
     pub ym_id: String,
-    pub file_path: String,
     pub local_title: String,
     pub local_artist: String,
     pub local_album: String,
@@ -128,7 +127,7 @@ impl Downloader {
         let (local_title, local_artist, local_album) = Self::planned_tags(entry, req);
         let guard = self.manifest.lock().ok()?;
         let item = guard.get(&entry.ym_id)?;
-        if item.url_version != entry.version {
+        if item.url_version != entry.version || !is_safe_file_name(&item.file_name) {
             return None;
         }
         let file_path = self.paths.tracks_dir.join(&item.file_name);
@@ -146,7 +145,6 @@ impl Downloader {
 
         Some(PreparedTrack {
             ym_id: entry.ym_id.clone(),
-            file_path: file_path.to_string_lossy().into_owned(),
             local_title: item.local_title.clone(),
             local_artist: item.local_artist.clone(),
             local_album: item.local_album.clone(),
@@ -246,6 +244,14 @@ impl Downloader {
             let mut last_err: Option<SpotCensorError> = None;
 
             for (idx, url) in candidates.iter().enumerate() {
+                if !crate::db::is_safe_public_http_url(url) {
+                    logger.warn(&format!(
+                        "Skipped unsafe mirror URL for track {}: {url}",
+                        entry.ym_id
+                    ));
+                    last_err = Some(SpotCensorError::Http("blocked unsafe mirror URL".to_string()));
+                    continue;
+                }
                 match self
                     .download_bytes_fast(url, 64 * 1024 * 1024)
                     .and_then(|bytes| {
@@ -323,7 +329,6 @@ impl Downloader {
 
         Ok(PreparedTrack {
             ym_id: entry.ym_id.clone(),
-            file_path: final_path.to_string_lossy().into_owned(),
             local_title,
             local_artist,
             local_album,
@@ -470,6 +475,9 @@ impl Downloader {
     }
 
     fn fetch_cover_best_effort(&self, url: &str) -> Option<(Vec<u8>, String)> {
+        if !crate::db::is_safe_public_http_url(url) {
+            return None;
+        }
         let resp = self.agent.get(url).call().ok()?;
         let mime = resp
             .header("Content-Type")
@@ -501,6 +509,17 @@ fn parse_content_range_total(header: &str) -> Option<u64> {
     } else {
         Some(total)
     }
+}
+
+fn is_safe_file_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 fn mp3_has_embedded_cover(path: &Path) -> bool {
@@ -606,5 +625,15 @@ mod tests {
         assert_eq!(parse_content_range_total("bytes 0-1023/*"), None);
         assert_eq!(parse_content_range_total("bytes 0-0/0"), None);
         assert_eq!(parse_content_range_total("invalid"), None);
+    }
+
+    #[test]
+    fn safe_file_name_blocks_path_traversal() {
+        assert!(is_safe_file_name("sc_25168291.mp3"));
+        assert!(!is_safe_file_name(""));
+        assert!(!is_safe_file_name("../secret.mp3"));
+        assert!(!is_safe_file_name("..\\secret.mp3"));
+        assert!(!is_safe_file_name("sub/track.mp3"));
+        assert!(!is_safe_file_name("C:\\Windows\\win.ini"));
     }
 }

@@ -168,7 +168,7 @@
             } catch (_) {}
             try {
                 await LocalFilesAPI.addFolder({ path: targetDir });
-                extLog("info", `Triggered Local Files rescan for ${targetDir}`);
+                extLog("info", "Triggered Local Files rescan");
             } catch (err) {
                 extLog("warn", `Local Files rescan addFolder failed: ${err && err.message}`);
             }

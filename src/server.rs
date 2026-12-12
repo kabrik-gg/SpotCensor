@@ -118,8 +118,6 @@ struct PrepareResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     local_album: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    file_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     already_cached: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -245,35 +243,64 @@ pub fn spawn_server(state: Arc<AppState>, port: u16) -> Result<(), String> {
     Ok(())
 }
 
-fn cors_headers() -> Vec<Header> {
-    let pairs = [
-        ("Access-Control-Allow-Origin", "*"),
-        ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
-        ("Access-Control-Allow-Headers", "Content-Type"),
-        ("Access-Control-Allow-Private-Network", "true"),
-        ("Cache-Control", "no-store"),
-    ];
+fn is_allowed_origin(origin: &str) -> bool {
+    matches!(
+        origin.trim().to_ascii_lowercase().as_str(),
+        "https://xpui.app.spotify.com" | "https://open.spotify.com" | "sp://xpui"
+    )
+}
+
+fn request_origin(request: &Request) -> Option<String> {
+    request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Origin"))
+        .map(|h| h.value.as_str().trim().to_string())
+}
+
+fn sanitize_log_message(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.trim().chars().take(500).collect()
+}
+
+fn cors_headers(allowed_origin: Option<&str>) -> Vec<Header> {
+    let mut pairs = vec![("Cache-Control", "no-store")];
+    if let Some(origin) = allowed_origin {
+        pairs.push(("Access-Control-Allow-Origin", origin));
+        pairs.push(("Vary", "Origin"));
+        pairs.push(("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));
+        pairs.push(("Access-Control-Allow-Headers", "Content-Type"));
+        pairs.push(("Access-Control-Allow-Private-Network", "true"));
+    }
     pairs
         .into_iter()
         .filter_map(|(k, v)| Header::from_bytes(k.as_bytes(), v.as_bytes()).ok())
         .collect()
 }
 
-fn send_json<T: Serialize>(request: Request, code: u16, payload: &T) {
+fn send_json<T: Serialize>(
+    request: Request,
+    code: u16,
+    payload: &T,
+    allowed_origin: Option<&str>,
+) {
     let body = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
     let mut resp = Response::from_string(body).with_status_code(StatusCode(code));
     if let Ok(ct) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
         resp.add_header(ct);
     }
-    for h in cors_headers() {
+    for h in cors_headers(allowed_origin) {
         resp.add_header(h);
     }
     let _ = request.respond(resp);
 }
 
-fn send_empty(request: Request, code: u16) {
+fn send_empty(request: Request, code: u16, allowed_origin: Option<&str>) {
     let mut resp = Response::empty(StatusCode(code));
-    for h in cors_headers() {
+    for h in cors_headers(allowed_origin) {
         resp.add_header(h);
     }
     let _ = request.respond(resp);
@@ -305,7 +332,7 @@ fn fnv1a_64_hex(s: &str) -> String {
     format!("{hash:016x}")
 }
 
-fn send_lyrics_not_found(request: Request) {
+fn send_lyrics_not_found(request: Request, allowed_origin: Option<&str>) {
     send_json(
         request,
         200,
@@ -317,12 +344,27 @@ fn send_lyrics_not_found(request: Request) {
             plain_lyrics: None,
             spotify_color_lyrics: None,
         },
+        allowed_origin,
     );
 }
 
 fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &Arc<PrefetchPool>) {
+    let origin = request_origin(&request);
+    if let Some(ref o) = origin {
+        if !is_allowed_origin(o) {
+            send_json(
+                request,
+                403,
+                &serde_json::json!({ "error": "forbidden origin" }),
+                None,
+            );
+            return;
+        }
+    }
+    let allowed_origin = origin.as_deref();
+
     if request.method() == &Method::Options {
-        send_empty(request, 204);
+        send_empty(request, 204, allowed_origin);
         return;
     }
 
@@ -360,14 +402,14 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                 replaced_total: total,
                 last_error: sync.last_error,
             };
-            send_json(request, 200, &resp);
+            send_json(request, 200, &resp, allowed_origin);
         }
 
         (&Method::Post, "/api/lyrics") => {
             let mut q: TrackQuery = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -402,6 +444,7 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                                     plain_lyrics: Some(parsed.plain_lyrics),
                                     spotify_color_lyrics: Some(color),
                                 },
+                                allowed_origin,
                             );
                             return;
                         }
@@ -455,19 +498,20 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                             plain_lyrics: Some(parsed.plain_lyrics),
                             spotify_color_lyrics: Some(color),
                         },
+                        allowed_origin,
                     );
                     return;
                 }
             }
 
-            send_lyrics_not_found(request);
+            send_lyrics_not_found(request, allowed_origin);
         }
 
         (&Method::Post, "/api/match") => {
             let q: TrackQuery = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -486,6 +530,7 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                         local_artist: None,
                         local_album: None,
                     },
+                    allowed_origin,
                 );
                 return;
             }
@@ -519,6 +564,7 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                             local_artist: Some(local_artist),
                             local_album: Some(local_album),
                         },
+                        allowed_origin,
                     );
                 }
                 None => {
@@ -537,6 +583,7 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                             local_artist: None,
                             local_album: None,
                         },
+                        allowed_origin,
                     );
                 }
             }
@@ -546,7 +593,7 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
             let q: TrackQuery = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -562,10 +609,10 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                         local_title: None,
                         local_artist: None,
                         local_album: None,
-                        file_path: None,
                         already_cached: None,
                         error: None,
                     },
+                    allowed_origin,
                 );
                 return;
             }
@@ -581,10 +628,10 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                         local_title: None,
                         local_artist: None,
                         local_album: None,
-                        file_path: None,
                         already_cached: None,
                         error: None,
                     },
+                    allowed_origin,
                 );
                 return;
             };
@@ -609,10 +656,10 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                         local_title: Some(prep.local_title),
                         local_artist: Some(prep.local_artist),
                         local_album: Some(prep.local_album),
-                        file_path: Some(prep.file_path),
                         already_cached: Some(prep.already_cached),
                         error: None,
                     },
+                    allowed_origin,
                 ),
                 Err(err) => {
                     state.logger.error(&format!(
@@ -629,10 +676,10 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                             local_title: None,
                             local_artist: None,
                             local_album: None,
-                            file_path: None,
                             already_cached: None,
                             error: Some(err.to_string()),
                         },
+                        allowed_origin,
                     );
                 }
             }
@@ -642,7 +689,7 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
             let body: PrefetchBody = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -677,14 +724,14 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                 }
             }
 
-            send_json(request, 200, &serde_json::json!({ "queued": queued }));
+            send_json(request, 200, &serde_json::json!({ "queued": queued }), allowed_origin);
         }
 
         (&Method::Post, "/api/ignore") => {
             let body: IgnoreBody = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -693,6 +740,7 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                 request,
                 200,
                 &serde_json::json!({ "ok": true, "ignored": ignored }),
+                allowed_origin,
             );
         }
 
@@ -702,45 +750,71 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                 request,
                 200,
                 &serde_json::json!({ "ok": true, "started": started }),
+                allowed_origin,
             );
         }
 
         (&Method::Post, "/api/toggle") => {
             let enabled = state.toggle_enabled();
-            send_json(request, 200, &serde_json::json!({ "enabled": enabled }));
+            send_json(request, 200, &serde_json::json!({ "enabled": enabled }), allowed_origin);
         }
 
         (&Method::Post, "/api/record") => {
             let body: RecordBody = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
             state.record_replacement(&body.uri, &body.title, &body.artist, &body.ym_id);
-            send_json(request, 200, &serde_json::json!({ "ok": true }));
+            send_json(request, 200, &serde_json::json!({ "ok": true }), allowed_origin);
         }
 
         (&Method::Post, "/api/log") => {
             let body: LogBody = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }));
+                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
-            let msg = format!("[EXT] {}", body.message);
-            match body.level.to_ascii_lowercase().as_str() {
-                "warn" => state.logger.warn(&msg),
-                "error" => state.logger.error(&msg),
-                _ => state.logger.info(&msg),
+            let clean = sanitize_log_message(&body.message);
+            if !clean.is_empty() {
+                let msg = format!("[EXT] {clean}");
+                match body.level.to_ascii_lowercase().as_str() {
+                    "warn" => state.logger.warn(&msg),
+                    "error" => state.logger.error(&msg),
+                    _ => state.logger.info(&msg),
+                }
             }
-            send_json(request, 200, &serde_json::json!({ "ok": true }));
+            send_json(request, 200, &serde_json::json!({ "ok": true }), allowed_origin);
         }
 
         _ => {
-            send_json(request, 404, &serde_json::json!({ "error": "not found" }));
+            send_json(request, 404, &serde_json::json!({ "error": "not found" }), allowed_origin);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_allowlist_blocks_external_and_null_origins() {
+        assert!(is_allowed_origin("https://xpui.app.spotify.com"));
+        assert!(is_allowed_origin("HTTPS://OPEN.SPOTIFY.COM"));
+        assert!(is_allowed_origin("sp://xpui"));
+        assert!(!is_allowed_origin("https://evil.example"));
+        assert!(!is_allowed_origin("null"));
+        assert!(!is_allowed_origin("https://xpui.app.spotify.com.evil.example"));
+    }
+
+    #[test]
+    fn sanitize_log_message_strips_crlf_and_truncates() {
+        assert_eq!(sanitize_log_message("ok\r\n[FAKE] forged"), "ok  [FAKE] forged");
+        let long = "a".repeat(600);
+        assert_eq!(sanitize_log_message(&long).chars().count(), 500);
     }
 }

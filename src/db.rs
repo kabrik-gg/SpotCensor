@@ -357,6 +357,9 @@ pub fn parse_list_v2(json_str: &str) -> Result<ParsedListV2, SpotCensorError> {
 
             if let Some(url) = resolved_url.filter(|u| !u.is_empty()) {
                 let full_url = ensure_https(&append_version_param(&url, ver.as_deref()));
+                if !is_safe_public_http_url(&full_url) {
+                    continue;
+                }
                 if let Some(d) = dur {
                     storage_durations.insert(track_id.clone(), d);
                 }
@@ -392,6 +395,9 @@ pub fn parse_list_v2(json_str: &str) -> Result<ParsedListV2, SpotCensorError> {
             }
             let raw = tmpl.replace("%%", &tid);
             let full_url = ensure_https(&append_version_param(&raw, ver.as_deref()));
+            if !is_safe_public_http_url(&full_url) {
+                continue;
+            }
             if let Some(d) = dur {
                 storage_durations.insert(tid.clone(), d);
             }
@@ -416,7 +422,10 @@ pub fn parse_list_v2(json_str: &str) -> Result<ParsedListV2, SpotCensorError> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            lyrics_urls.insert(tid.clone(), ensure_https(lrc_raw));
+            let lrc_url = ensure_https(lrc_raw);
+            if is_safe_public_http_url(&lrc_url) {
+                lyrics_urls.insert(tid.clone(), lrc_url);
+            }
         }
 
         let Some(raw_title) = meta.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) else {
@@ -491,6 +500,55 @@ pub fn extract_host(url: &str) -> Option<String> {
     } else {
         Some(host)
     }
+}
+
+/// Returns true only for public `http://` or `https://` URLs (blocks local/private/metadata SSRF).
+pub fn is_safe_public_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some((scheme, after_scheme)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("").trim();
+    if host_port.starts_with('[') {
+        return false;
+    }
+
+    let Some(host) = extract_host(trimmed) else {
+        return false;
+    };
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || !host.contains('.')
+    {
+        return false;
+    }
+
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+        if ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || o[0] == 0
+            || is_cgnat
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 const JSDELIVR_MIRROR_HOSTS: &[&str] = &[
@@ -573,6 +631,9 @@ pub fn parse_source_list(json_str: &str) -> Result<ParsedListV2, SpotCensorError
                 continue;
             };
             let full_url = ensure_https(&append_version_param(&url, ver.as_deref()));
+            if !is_safe_public_http_url(&full_url) {
+                continue;
+            }
             audio.push(ParsedAudioEntry {
                 ym_id: tid.to_string(),
                 audio_url: full_url,
@@ -872,7 +933,11 @@ fn sync_database_inner(
     for url in extra_urls {
         let trimmed = url.trim();
         if !trimmed.is_empty() && !urls.iter().any(|u| u == trimmed) {
-            urls.push(trimmed.to_string());
+            if is_safe_public_http_url(trimmed) {
+                urls.push(trimmed.to_string());
+            } else {
+                logger.warn(&format!("Skipped unsafe extra_list_urls entry: {trimmed}"));
+            }
         }
     }
 
@@ -1292,5 +1357,21 @@ mod tests {
         );
 
         assert!(github_raw_to_jsdelivr_mirrors("https://huggingface.co/a/b/c").is_empty());
+    }
+
+    #[test]
+    fn safe_public_http_url_rejects_private_loopback_and_file_schemes() {
+        assert!(is_safe_public_http_url(
+            "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json"
+        ));
+        assert!(is_safe_public_http_url("http://198.51.100.20/track.mp3"));
+        assert!(!is_safe_public_http_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_safe_public_http_url("https://localhost:41957/api/status"));
+        assert!(!is_safe_public_http_url("http://127.0.0.1:41957/api/status"));
+        assert!(!is_safe_public_http_url("http://169.254.169.254/latest/meta-data/"));
+        assert!(!is_safe_public_http_url("http://10.0.0.5/track.mp3"));
+        assert!(!is_safe_public_http_url("http://192.168.1.10/track.mp3"));
+        assert!(!is_safe_public_http_url("http://[::1]:41957/"));
+        assert!(!is_safe_public_http_url("https://intranet/secret"));
     }
 }

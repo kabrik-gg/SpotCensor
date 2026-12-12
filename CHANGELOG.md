@@ -13,6 +13,12 @@
 - Приоритетный пул предзагрузки `PrefetchPool` (очередь до 6 треков, прогрев видимого плейлиста/альбома и по `mousedown`), ускоренное переключение локального трека в `extension/spotcensor.js`.
 - Резервный поиск текстов через `lrclib.net` (`/api/get` и `/api/search`) с дисковым кэшем и сохранение исходного `spotify:track:<id>` для локальных подмен.
 
+### Безопасность
+
+- Ограничен CORS и доступ к локальному HTTP API белым списком `Origin` Spotify (`https://xpui.app.spotify.com`, `https://open.spotify.com`, `sp://xpui`), сторонние сайты получают `403`.
+- Добавлена проверка публичных HTTP/HTTPS URL (`is_safe_public_http_url`) против SSRF и валидация имени файла из `downloaded.json` (`is_safe_file_name`) против path traversal.
+- Добавлена санитизация сообщений `/api/log`, убраны `filePath` из `/api/prepare` и локальный путь из лога пересканирования `extension/spotcensor.js`.
+
 ## [1.0.0] - 2026-12-12
 
 ### Добавлено
