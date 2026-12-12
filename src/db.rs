@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -51,11 +51,20 @@ pub struct ParsedAudioEntry {
     pub duration_ms: Option<u64>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ParsedListV2 {
     pub audio: Vec<ParsedAudioEntry>,
     pub embedded_meta: HashMap<String, CachedTrackMeta>,
     pub lyrics_urls: HashMap<String, String>,
+}
+
+/// In-memory HTTP ETag, parsed list, and host speed cache across periodic syncs.
+#[derive(Debug, Default)]
+pub struct SyncCache {
+    etags: HashMap<String, String>,
+    parsed_by_url: HashMap<String, ParsedListV2>,
+    host_latency_ms: HashMap<String, u64>,
+    last_probe_epoch: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -899,6 +908,8 @@ pub fn sync_database(
     extra_urls: &[String],
     index: &Arc<RwLock<TrackIndex>>,
     status: &Arc<RwLock<SyncStatus>>,
+    sync_cache: &Mutex<SyncCache>,
+    force: bool,
     logger: &Logger,
 ) -> Result<(), SpotCensorError> {
     if let Ok(mut st) = status.write() {
@@ -909,7 +920,7 @@ pub fn sync_database(
         st.last_error = None;
     }
 
-    let res = sync_database_inner(paths, extra_urls, index, status, logger);
+    let res = sync_database_inner(paths, extra_urls, index, status, sync_cache, force, logger);
 
     if let Ok(mut st) = status.write() {
         st.syncing = false;
@@ -926,6 +937,8 @@ fn sync_database_inner(
     extra_urls: &[String],
     index: &Arc<RwLock<TrackIndex>>,
     status: &Arc<RwLock<SyncStatus>>,
+    sync_cache: &Mutex<SyncCache>,
+    force: bool,
     logger: &Logger,
 ) -> Result<(), SpotCensorError> {
     let agent = build_http_agent(25)?;
@@ -941,31 +954,108 @@ fn sync_database_inner(
         }
     }
 
+    let now_epoch = chrono::Utc::now().timestamp();
+    let (prev_etags, prev_parsed, prev_latency, last_probe_epoch) = sync_cache
+        .lock()
+        .map(|sc| {
+            (
+                sc.etags.clone(),
+                sc.parsed_by_url.clone(),
+                sc.host_latency_ms.clone(),
+                sc.last_probe_epoch,
+            )
+        })
+        .unwrap_or_default();
+
     logger.info(&format!("Fetching {} track list source(s)...", urls.len()));
 
     let mut parsed_lists = Vec::new();
+    let mut new_etags = HashMap::new();
+    let mut new_parsed = HashMap::new();
+    let mut any_changed = false;
     let mut last_fetch_err: Option<SpotCensorError> = None;
 
     for (idx, url) in urls.iter().enumerate() {
-        match agent
-            .get(url)
-            .call()
-            .map_err(|e| SpotCensorError::Http(e.to_string()))
-            .and_then(|r| r.into_string().map_err(|e| SpotCensorError::Http(e.to_string())))
-            .and_then(|body| parse_source_list(&body))
-        {
-            Ok(parsed_one) => {
-                logger.info(&format!(
-                    "Source #{} ({}) loaded: {} tracks",
-                    idx + 1,
-                    url,
-                    parsed_one.audio.len()
-                ));
-                parsed_lists.push(parsed_one);
+        let mut req = agent.get(url);
+        if !force {
+            if let (Some(etag), Some(_)) = (prev_etags.get(url), prev_parsed.get(url)) {
+                req = req.set("If-None-Match", etag);
+            }
+        }
+
+        match req.call() {
+            Ok(resp) if resp.status() == 304 => {
+                if let Some(cached_one) = prev_parsed.get(url).cloned() {
+                    if let Some(etag) = prev_etags.get(url) {
+                        new_etags.insert(url.clone(), etag.clone());
+                    }
+                    new_parsed.insert(url.clone(), cached_one.clone());
+                    parsed_lists.push(cached_one);
+                }
+            }
+            Err(ureq::Error::Status(304, _)) => {
+                if let Some(cached_one) = prev_parsed.get(url).cloned() {
+                    if let Some(etag) = prev_etags.get(url) {
+                        new_etags.insert(url.clone(), etag.clone());
+                    }
+                    new_parsed.insert(url.clone(), cached_one.clone());
+                    parsed_lists.push(cached_one);
+                }
+            }
+            Ok(resp) => {
+                let etag = resp
+                    .header("ETag")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let parsed_res = resp
+                    .into_string()
+                    .map_err(|e| SpotCensorError::Http(e.to_string()))
+                    .and_then(|body| parse_source_list(&body));
+                match parsed_res {
+                    Ok(parsed_one) => {
+                        logger.info(&format!(
+                            "Source #{} ({}) loaded: {} tracks",
+                            idx + 1,
+                            url,
+                            parsed_one.audio.len()
+                        ));
+                        if let Some(tag) = etag {
+                            new_etags.insert(url.clone(), tag);
+                        }
+                        new_parsed.insert(url.clone(), parsed_one.clone());
+                        any_changed = true;
+                        parsed_lists.push(parsed_one);
+                    }
+                    Err(err) => {
+                        logger.warn(&format!("Failed to load source #{} ({url}): {err}", idx + 1));
+                        if let Some(cached_one) = prev_parsed.get(url).cloned() {
+                            if let Some(tag) = prev_etags.get(url) {
+                                new_etags.insert(url.clone(), tag.clone());
+                            }
+                            new_parsed.insert(url.clone(), cached_one.clone());
+                            parsed_lists.push(cached_one);
+                        } else {
+                            last_fetch_err = Some(err);
+                        }
+                    }
+                }
             }
             Err(err) => {
-                logger.warn(&format!("Failed to load source #{} ({url}): {err}", idx + 1));
-                last_fetch_err = Some(err);
+                let http_err = SpotCensorError::Http(err.to_string());
+                logger.warn(&format!(
+                    "Failed to load source #{} ({url}): {http_err}",
+                    idx + 1
+                ));
+                if let Some(cached_one) = prev_parsed.get(url).cloned() {
+                    if let Some(tag) = prev_etags.get(url) {
+                        new_etags.insert(url.clone(), tag.clone());
+                    }
+                    new_parsed.insert(url.clone(), cached_one.clone());
+                    parsed_lists.push(cached_one);
+                } else {
+                    last_fetch_err = Some(http_err);
+                }
             }
         }
     }
@@ -975,7 +1065,32 @@ fn sync_database_inner(
             .unwrap_or_else(|| SpotCensorError::Http("no database sources available".to_string())));
     }
 
-    let host_latency = probe_host_latencies(&parsed_lists, logger);
+    let need_probe = force || prev_latency.is_empty() || now_epoch - last_probe_epoch >= 3 * 3600;
+    let already_ready = status.read().is_ok_and(|s| s.ready);
+    if !force && !any_changed && !need_probe && already_ready {
+        if let Ok(mut sc) = sync_cache.lock() {
+            sc.etags = new_etags;
+            sc.parsed_by_url = new_parsed;
+        }
+        logger.info(&format!(
+            "DB sync: all {} source(s) unchanged (304 Not Modified).",
+            parsed_lists.len()
+        ));
+        return Ok(());
+    }
+
+    let (host_latency, probe_epoch) = if need_probe {
+        (probe_host_latencies(&parsed_lists, logger), now_epoch)
+    } else {
+        (prev_latency, last_probe_epoch)
+    };
+    if let Ok(mut sc) = sync_cache.lock() {
+        sc.etags = new_etags;
+        sc.parsed_by_url = new_parsed;
+        sc.host_latency_ms = host_latency.clone();
+        sc.last_probe_epoch = probe_epoch;
+    }
+
     let parsed = merge_parsed_lists_with_latency(parsed_lists, &host_latency);
     let db_count = parsed.audio.len();
     let lyrics_count = parsed.lyrics_urls.len();
@@ -1373,5 +1488,27 @@ mod tests {
         assert!(!is_safe_public_http_url("http://192.168.1.10/track.mp3"));
         assert!(!is_safe_public_http_url("http://[::1]:41957/"));
         assert!(!is_safe_public_http_url("https://intranet/secret"));
+    }
+
+    #[test]
+    fn sync_cache_default_and_cloned_list_merge_consistently() {
+        let cache = SyncCache::default();
+        assert!(cache.etags.is_empty());
+        assert!(cache.parsed_by_url.is_empty());
+        let list = ParsedListV2 {
+            audio: vec![ParsedAudioEntry {
+                ym_id: "123".to_string(),
+                audio_url: "https://cdn.example/123.mp3".to_string(),
+                fallback_urls: Vec::new(),
+                version: None,
+                duration_ms: Some(180_000),
+            }],
+            embedded_meta: HashMap::new(),
+            lyrics_urls: HashMap::new(),
+        };
+        let cloned = list.clone();
+        let merged = merge_parsed_lists_with_latency(vec![cloned], &cache.host_latency_ms);
+        assert_eq!(merged.audio.len(), 1);
+        assert_eq!(merged.audio[0].ym_id, "123");
     }
 }

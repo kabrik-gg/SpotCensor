@@ -37,6 +37,13 @@ struct IgnoreBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CustomBody {
+    uri: String,
+    file_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RecordBody {
     #[serde(default)]
     uri: String,
@@ -59,12 +66,14 @@ struct LogBody {
 #[serde(rename_all = "camelCase")]
 struct StatusResponse {
     enabled: bool,
+    quiet_mode: bool,
     ready: bool,
     syncing: bool,
     db_count: usize,
     resolved_count: usize,
     lyrics_count: usize,
     cached_files: usize,
+    cache_size_bytes: u64,
     tracks_dir: String,
     replaced_today: u64,
     replaced_total: u64,
@@ -205,14 +214,24 @@ impl PrefetchPool {
                 spotify_album: job.album.as_deref(),
                 tag_suffix: job.tag_suffix,
             };
-            if let Err(err) = state.downloader.prepare(&job.entry, &req, &state.logger) {
-                state
-                    .logger
-                    .warn(&format!("Prefetch failed for {}: {err}", job.entry.ym_id));
-            } else if let Some(lrc_url) = job.entry.lyrics_url.as_deref() {
-                let _ = state
-                    .lyrics
-                    .fetch_or_cached(&job.entry.ym_id, lrc_url, &state.logger);
+            match state.downloader.prepare(&job.entry, &req, &state.logger) {
+                Ok(prep) => {
+                    if !prep.already_cached {
+                        state
+                            .downloader
+                            .enforce_cache_limit(state.max_cache_mb(), &state.logger);
+                    }
+                    if let Some(lrc_url) = job.entry.lyrics_url.as_deref() {
+                        let _ = state
+                            .lyrics
+                            .fetch_or_cached(&job.entry.ym_id, lrc_url, &state.logger);
+                    }
+                }
+                Err(err) => {
+                    state
+                        .logger
+                        .warn(&format!("Prefetch failed for {}: {err}", job.entry.ym_id));
+                }
             }
 
             if let Ok(mut q) = self.inner.lock() {
@@ -323,6 +342,19 @@ fn find_match(state: &AppState, q: &TrackQuery) -> Option<TrackEntry> {
         .cloned()
 }
 
+fn custom_track_key(uri: &str) -> String {
+    let raw = uri.strip_prefix("spotify:track:").unwrap_or(uri);
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if clean.is_empty() {
+        "track".to_string()
+    } else {
+        clean
+    }
+}
+
 fn fnv1a_64_hex(s: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in s.as_bytes() {
@@ -389,14 +421,17 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                 (enabled, sync, today, total)
             };
 
+            let (cached_files, cache_size_bytes) = state.downloader.cache_stats();
             let resp = StatusResponse {
                 enabled,
+                quiet_mode: state.is_quiet_mode(),
                 ready: sync.ready,
                 syncing: sync.syncing,
                 db_count: sync.db_count,
                 resolved_count: sync.resolved_count,
                 lyrics_count: sync.lyrics_count,
-                cached_files: state.downloader.cached_file_count(),
+                cached_files,
+                cache_size_bytes,
                 tracks_dir: state.paths.tracks_dir.to_string_lossy().into_owned(),
                 replaced_today: today,
                 replaced_total: total,
@@ -535,8 +570,56 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                 return;
             }
 
-            let tag_suffix = state.settings.read().map_or(true, |s| s.tag_suffix);
+            let tag_suffix = state.is_tag_suffix();
             let artists_str = q.artists.join(", ");
+            if let Some(custom_path) = state.get_custom_file(&q.uri) {
+                let custom_key = custom_track_key(&q.uri);
+                let custom_ym_id = format!("custom_{custom_key}");
+                let tag_req = TagRequest {
+                    spotify_title: &q.title,
+                    spotify_artists: &q.artists,
+                    spotify_album: q.album.as_deref(),
+                    tag_suffix,
+                };
+                let (local_title, local_artist, local_album) =
+                    crate::downloader::Downloader::planned_tags_parts(
+                        &custom_key,
+                        &[],
+                        None,
+                        &tag_req,
+                    );
+                let cached = crate::downloader::Downloader::custom_file_version(&custom_path)
+                    .ok()
+                    .and_then(|(_, ver)| {
+                        state.downloader.is_cached_by_id(
+                            &custom_ym_id,
+                            Some(&ver),
+                            &local_title,
+                            &local_artist,
+                            &local_album,
+                        )
+                    });
+                state.logger.info(&format!(
+                    "Match HIT (custom): {artists_str} - {} -> {custom_ym_id}",
+                    q.title
+                ));
+                send_json(
+                    request,
+                    200,
+                    &MatchResponse {
+                        matched: true,
+                        ignored: false,
+                        ym_id: Some(custom_ym_id),
+                        already_cached: Some(cached.is_some()),
+                        local_title: Some(local_title),
+                        local_artist: Some(local_artist),
+                        local_album: Some(local_album),
+                    },
+                    allowed_origin,
+                );
+                return;
+            }
+
             match find_match(state, &q) {
                 Some(entry) => {
                     state.logger.info(&format!(
@@ -617,6 +700,69 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                 return;
             }
 
+            let tag_suffix = state.is_tag_suffix();
+            let tag_req = TagRequest {
+                spotify_title: &q.title,
+                spotify_artists: &q.artists,
+                spotify_album: q.album.as_deref(),
+                tag_suffix,
+            };
+
+            if let Some(custom_path) = state.get_custom_file(&q.uri) {
+                let custom_key = custom_track_key(&q.uri);
+                match state.downloader.prepare_from_local_file(
+                    &custom_key,
+                    &custom_path,
+                    &tag_req,
+                    &state.logger,
+                ) {
+                    Ok(prep) => {
+                        if !prep.already_cached {
+                            state
+                                .downloader
+                                .enforce_cache_limit(state.max_cache_mb(), &state.logger);
+                        }
+                        send_json(
+                            request,
+                            200,
+                            &PrepareResponse {
+                                matched: true,
+                                ready: true,
+                                ym_id: Some(prep.ym_id),
+                                local_title: Some(prep.local_title),
+                                local_artist: Some(prep.local_artist),
+                                local_album: Some(prep.local_album),
+                                already_cached: Some(prep.already_cached),
+                                error: None,
+                            },
+                            allowed_origin,
+                        );
+                    }
+                    Err(err) => {
+                        state.logger.error(&format!(
+                            "Custom prepare failed for {}: {err}",
+                            q.title
+                        ));
+                        send_json(
+                            request,
+                            200,
+                            &PrepareResponse {
+                                matched: true,
+                                ready: false,
+                                ym_id: Some(format!("custom_{custom_key}")),
+                                local_title: None,
+                                local_artist: None,
+                                local_album: None,
+                                already_cached: None,
+                                error: Some(err.to_string()),
+                            },
+                            allowed_origin,
+                        );
+                    }
+                }
+                return;
+            }
+
             let Some(entry) = find_match(state, &q) else {
                 send_json(
                     request,
@@ -636,31 +782,30 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                 return;
             };
 
-            let tag_suffix = state.settings.read().map_or(true, |s| s.tag_suffix);
-            let tag_req = TagRequest {
-                spotify_title: &q.title,
-                spotify_artists: &q.artists,
-                spotify_album: q.album.as_deref(),
-                tag_suffix,
-            };
-
             let _fg = state.downloader.begin_foreground();
             match state.downloader.prepare(&entry, &tag_req, &state.logger) {
-                Ok(prep) => send_json(
-                    request,
-                    200,
-                    &PrepareResponse {
-                        matched: true,
-                        ready: true,
-                        ym_id: Some(prep.ym_id),
-                        local_title: Some(prep.local_title),
-                        local_artist: Some(prep.local_artist),
-                        local_album: Some(prep.local_album),
-                        already_cached: Some(prep.already_cached),
-                        error: None,
-                    },
-                    allowed_origin,
-                ),
+                Ok(prep) => {
+                    if !prep.already_cached {
+                        state
+                            .downloader
+                            .enforce_cache_limit(state.max_cache_mb(), &state.logger);
+                    }
+                    send_json(
+                        request,
+                        200,
+                        &PrepareResponse {
+                            matched: true,
+                            ready: true,
+                            ym_id: Some(prep.ym_id),
+                            local_title: Some(prep.local_title),
+                            local_artist: Some(prep.local_artist),
+                            local_album: Some(prep.local_album),
+                            already_cached: Some(prep.already_cached),
+                            error: None,
+                        },
+                        allowed_origin,
+                    );
+                }
                 Err(err) => {
                     state.logger.error(&format!(
                         "Prepare failed for {} ({}): {err}",
@@ -744,8 +889,22 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
             );
         }
 
+        (&Method::Post, "/api/custom") => {
+            let body: CustomBody = match read_json_body(&mut request) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                    return;
+                }
+            };
+            match state.set_custom_file(&body.uri, body.file_name) {
+                Ok(()) => send_json(request, 200, &serde_json::json!({ "ok": true }), allowed_origin),
+                Err(e) => send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin),
+            }
+        }
+
         (&Method::Post, "/api/sync") => {
-            let started = state.trigger_sync();
+            let started = state.trigger_force_sync();
             send_json(
                 request,
                 200,

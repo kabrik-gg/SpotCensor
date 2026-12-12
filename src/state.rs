@@ -1,3 +1,5 @@
+use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -5,8 +7,8 @@ use std::thread;
 use crate::config::{
     load_json_or_default, save_json_atomic, AppPaths, Logger, Overrides, Settings, Stats,
 };
-use crate::db::{self, SyncStatus};
-use crate::downloader::Downloader;
+use crate::db::{self, SyncCache, SyncStatus};
+use crate::downloader::{is_safe_file_name, Downloader};
 use crate::error::SpotCensorError;
 use crate::lyrics::LyricsProvider;
 use crate::normalize::TrackIndex;
@@ -22,6 +24,7 @@ pub struct AppState {
     pub downloader: Downloader,
     pub lyrics: LyricsProvider,
     pub logger: Logger,
+    pub sync_cache: Mutex<SyncCache>,
     sync_in_flight: AtomicBool,
 }
 
@@ -46,6 +49,7 @@ impl AppState {
             downloader,
             lyrics,
             logger,
+            sync_cache: Mutex::new(SyncCache::default()),
             sync_in_flight: AtomicBool::new(false),
         }))
     }
@@ -70,6 +74,121 @@ impl AppState {
     pub fn toggle_enabled(&self) -> bool {
         let next = !self.is_enabled();
         self.set_enabled(next)
+    }
+
+    pub fn is_quiet_mode(&self) -> bool {
+        self.settings.read().is_ok_and(|s| s.quiet_mode)
+    }
+
+    pub fn toggle_quiet_mode(&self) -> bool {
+        let mut next = false;
+        if let Ok(mut s) = self.settings.write() {
+            s.quiet_mode = !s.quiet_mode;
+            next = s.quiet_mode;
+            let _ = save_json_atomic(&self.paths.settings_path, &*s);
+        }
+        self.logger.info(if next {
+            "Quiet mode enabled."
+        } else {
+            "Quiet mode disabled."
+        });
+        next
+    }
+
+    pub fn is_tag_suffix(&self) -> bool {
+        self.settings.read().map_or(true, |s| s.tag_suffix)
+    }
+
+    pub fn toggle_tag_suffix(&self) -> bool {
+        let mut next = true;
+        if let Ok(mut s) = self.settings.write() {
+            s.tag_suffix = !s.tag_suffix;
+            next = s.tag_suffix;
+            let _ = save_json_atomic(&self.paths.settings_path, &*s);
+        }
+        self.logger.info(if next {
+            "Tag suffix (*) enabled."
+        } else {
+            "Tag suffix (*) disabled."
+        });
+        next
+    }
+
+    pub fn max_cache_mb(&self) -> u64 {
+        self.settings.read().map_or(1024, |s| s.max_cache_mb)
+    }
+
+    pub fn cycle_max_cache_mb(&self) -> u64 {
+        let mut next = 1024;
+        if let Ok(mut s) = self.settings.write() {
+            next = match s.max_cache_mb {
+                512 => 1024,
+                1024 => 2048,
+                2048 => 0,
+                _ => 512,
+            };
+            s.max_cache_mb = next;
+            let _ = save_json_atomic(&self.paths.settings_path, &*s);
+        }
+        self.logger.info(&format!(
+            "Max cache limit set to {}",
+            if next == 0 {
+                "unlimited".to_string()
+            } else {
+                format!("{next} MB")
+            }
+        ));
+        self.downloader.enforce_cache_limit(next, &self.logger);
+        next
+    }
+
+    pub fn get_custom_file(&self, uri: &str) -> Option<PathBuf> {
+        if let Ok(o) = self.overrides.read() {
+            if let Some(name) = o.custom_files.get(uri) {
+                if is_safe_file_name(name) {
+                    let candidate = self.paths.custom_dir.join(name);
+                    if fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        if let Some(id) = uri.strip_prefix("spotify:track:") {
+            if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                let candidate = self.paths.custom_dir.join(format!("{id}.mp3"));
+                if fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn set_custom_file(&self, uri: &str, file_name: Option<String>) -> Result<(), String> {
+        if !uri.starts_with("spotify:track:") {
+            return Err("invalid spotify track URI".to_string());
+        }
+        if let Some(ref name) = file_name {
+            if !is_safe_file_name(name) {
+                return Err("unsafe file name".to_string());
+            }
+        }
+        if let Ok(mut o) = self.overrides.write() {
+            match file_name {
+                Some(ref name) => {
+                    o.custom_files.insert(uri.to_string(), name.clone());
+                }
+                None => {
+                    o.custom_files.remove(uri);
+                }
+            }
+            save_json_atomic(&self.paths.overrides_path, &*o).map_err(|e| e.to_string())?;
+        }
+        self.logger.info(&format!(
+            "Custom file mapping for {uri} {}",
+            if file_name.is_some() { "updated" } else { "removed" }
+        ));
+        Ok(())
     }
 
     pub fn is_ignored(&self, uri: &str) -> bool {
@@ -107,8 +226,17 @@ impl AppState {
         ));
     }
 
-    /// Triggers an asynchronous database sync if one is not already running.
+    /// Triggers an asynchronous database sync (respecting HTTP ETag cache) if not already running.
     pub fn trigger_sync(self: &Arc<Self>) -> bool {
+        self.trigger_sync_with_force(false)
+    }
+
+    /// Triggers an immediate forced database sync bypassing ETag and speed-probe caches.
+    pub fn trigger_force_sync(self: &Arc<Self>) -> bool {
+        self.trigger_sync_with_force(true)
+    }
+
+    fn trigger_sync_with_force(self: &Arc<Self>, force: bool) -> bool {
         if self
             .sync_in_flight
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -129,6 +257,8 @@ impl AppState {
                 &extra_urls,
                 &state.index,
                 &state.sync_status,
+                &state.sync_cache,
+                force,
                 &state.logger,
             ) {
                 state.logger.error(&format!("Database sync failed: {err}"));

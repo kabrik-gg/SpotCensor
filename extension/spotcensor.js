@@ -8,11 +8,26 @@
     let daemonOnline = false;
     let offlineNotified = false;
     let enabled = true;
+    let quietMode = false;
     let tracksDir = "";
     let folderEnsuredFor = "";
     let currentOpId = 0;
     let lastHandledUri = "";
     let lastHandledAt = 0;
+    let lastSeenUri = "";
+    let lastSwappedOrigUri = "";
+    let lastSwappedLocalUri = "";
+    let lastBackIntentAt = 0;
+    let tempBypassUri = "";
+    let tempBypassUntil = 0;
+
+    function notify(message, isError = false) {
+        if (isError) {
+            Spicetify.showNotification(message, true);
+        } else if (!quietMode) {
+            Spicetify.showNotification(message);
+        }
+    }
 
     function sleep(ms) {
         return new Promise((resolve) => setTimeout(resolve, ms));
@@ -70,6 +85,7 @@
             daemonOnline = true;
             offlineNotified = false;
             enabled = Boolean(st.enabled);
+            quietMode = Boolean(st.quietMode);
             if (st.tracksDir) {
                 tracksDir = st.tracksDir;
             }
@@ -446,12 +462,42 @@
 
     async function onSongChange() {
         const currentItem = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
+        const curRawUri = (currentItem && (currentItem.uri || (currentItem.contextTrack && currentItem.contextTrack.uri))) || "";
+        const prevSeenUri = lastSeenUri;
+        if (curRawUri) {
+            lastSeenUri = curRawUri;
+        }
+        void syncLocalLikeButton();
+
         const meta = extractTrackMeta(currentItem);
         if (!meta) {
             return;
         }
 
         const now = Date.now();
+        if (meta.uri === tempBypassUri && now < tempBypassUntil) {
+            return;
+        }
+
+        if (prevSeenUri === lastSwappedLocalUri && meta.uri === lastSwappedOrigUri) {
+            const qNext = Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks)
+                ? Spicetify.Queue.nextTracks[0]
+                : null;
+            const qNextUri = qNext && ((qNext.contextTrack && qNext.contextTrack.uri) || qNext.uri || "");
+            if (now - lastBackIntentAt < 1800 || qNextUri === lastSwappedLocalUri) {
+                lastSwappedOrigUri = "";
+                lastSwappedLocalUri = "";
+                extLog("info", "Skipped back past censored stub");
+                const PlayerAPI = Spicetify.Platform && Spicetify.Platform.PlayerAPI;
+                if (PlayerAPI && typeof PlayerAPI.skipToPrevious === "function") {
+                    await PlayerAPI.skipToPrevious();
+                } else if (typeof Spicetify.Player.back === "function") {
+                    Spicetify.Player.back();
+                }
+                return;
+            }
+        }
+
         if (meta.uri === lastHandledUri && now - lastHandledAt < 3000) {
             return;
         }
@@ -488,7 +534,7 @@
 
         const wasPlaying = Spicetify.Player.isPlaying();
         if (!matchRes.alreadyCached) {
-            Spicetify.showNotification("SpotCensor: загружаю оригинал...");
+            notify("SpotCensor: загружаю оригинал...");
             if (wasPlaying) {
                 Spicetify.Player.pause();
             }
@@ -555,6 +601,9 @@
             extLog("info", `Local track found: ${localTrack.uri}`);
             rememberOriginalTrackId(localTrack.uri, meta.uri, meta.title, meta.artists.join(", "));
             const swapped = await swapToLocalTrack(localTrack.uri);
+            lastSwappedOrigUri = meta.uri;
+            lastSwappedLocalUri = localTrack.uri;
+            lastSeenUri = localTrack.uri;
             extLog(swapped ? "info" : "warn", `Swap ${swapped ? "succeeded" : "did not verify"} for ${localTrack.uri}`);
             if (wasPlaying && !Spicetify.Player.isPlaying()) {
                 Spicetify.Player.play();
@@ -567,7 +616,7 @@
                 ymId: prepRes.ymId || "",
             }).catch(() => {});
 
-            Spicetify.showNotification(`SpotCensor: ${meta.title} (оригинал)`);
+            notify(`SpotCensor: ${meta.title} (оригинал)`);
         } catch (err) {
             extLog("error", `Swap failed: ${err && err.message}`);
             console.error("[SpotCensor] swap failed:", err);
@@ -770,21 +819,144 @@
         }
     }
 
+    function resolveOriginalUri(uri) {
+        if (typeof uri !== "string") return "";
+        if (uri.startsWith("spotify:track:")) return uri;
+        if (!uri.startsWith("spotify:local:")) return "";
+        const item = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
+        let title = "";
+        let artist = "";
+        if (item && item.uri === uri) {
+            const md = item.metadata || {};
+            title = stripSuffix(item.name || md.title || "");
+            artist = (item.artists && item.artists[0] && item.artists[0].name) || md.artist_name || "";
+        }
+        const origId = getOriginalTrackId(uri, title, artist);
+        return origId ? `spotify:track:${origId}` : "";
+    }
+
+    function setLikeButtonVisual(btn, liked) {
+        btn.dataset.liked = liked ? "1" : "0";
+        btn.style.color = liked ? "#1db954" : "#b3b3b3";
+        btn.setAttribute("aria-label", liked ? "Убрать лайк с оригинала" : "Лайкнуть оригинал в Spotify");
+        btn.title = liked ? "Убрать лайк с оригинала в Spotify" : "Лайкнуть оригинал в Spotify";
+        btn.innerHTML = liked
+            ? '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M15.724 4.22A4.313 4.313 0 0 0 12.192.814a4.269 4.269 0 0 0-3.622 1.13.837.837 0 0 1-1.14 0 4.272 4.272 0 0 0-6.21 5.855l5.916 7.05a1.128 1.128 0 0 0 1.727 0l5.916-7.05a4.228 4.228 0 0 0 .945-3.577z"/></svg>'
+            : '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M1.69 2A4.582 4.582 0 0 1 8 2.023 4.583 4.583 0 0 1 11.88.817h.002a4.618 4.618 0 0 1 3.782 3.65v.003a4.543 4.543 0 0 1-1.011 3.84L9.35 14.629a1.765 1.765 0 0 1-2.093.464 1.762 1.762 0 0 1-.605-.463L1.348 8.309A4.582 4.582 0 0 1 1.689 2zm3.158.252A3.082 3.082 0 0 0 2.49 7.337l.005.005L7.8 13.664a.264.264 0 0 0 .311.069.262.262 0 0 0 .09-.069l5.312-6.33a3.043 3.043 0 0 0 .68-2.573 3.118 3.118 0 0 0-2.551-2.463 3.079 3.079 0 0 0-2.612.816l-.007.007a1.501 1.501 0 0 1-2.045 0l-.009-.008a3.082 3.082 0 0 0-2.121-.861z"/></svg>';
+    }
+
+    async function syncLocalLikeButton() {
+        const existing = document.getElementById("spotcensor-like-btn");
+        const item = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
+        const uri = (item && item.uri) || "";
+        const origUri = uri.startsWith("spotify:local:") ? resolveOriginalUri(uri) : "";
+        const LibraryAPI = Spicetify.Platform && Spicetify.Platform.LibraryAPI;
+        if (!origUri || !LibraryAPI) {
+            if (existing) existing.remove();
+            return;
+        }
+
+        const widget = document.querySelector('[data-testid="now-playing-widget"]');
+        if (!widget) return;
+
+        let btn = existing;
+        if (!btn) {
+            btn = document.createElement("button");
+            btn.id = "spotcensor-like-btn";
+            btn.type = "button";
+            btn.style.cssText =
+                "background:transparent;border:none;cursor:pointer;padding:4px 8px;display:inline-flex;align-items:center;justify-content:center;transition:color .15s ease;margin-left:4px;";
+            btn.addEventListener("click", async () => {
+                const targetUri = btn.dataset.origUri;
+                if (!targetUri || !Spicetify.Platform || !Spicetify.Platform.LibraryAPI) return;
+                const wasLiked = btn.dataset.liked === "1";
+                try {
+                    if (wasLiked && typeof Spicetify.Platform.LibraryAPI.remove === "function") {
+                        await Spicetify.Platform.LibraryAPI.remove({ uris: [targetUri] });
+                        setLikeButtonVisual(btn, false);
+                        notify("SpotCensor: удалено из любимых треков");
+                    } else if (!wasLiked && typeof Spicetify.Platform.LibraryAPI.add === "function") {
+                        await Spicetify.Platform.LibraryAPI.add({ uris: [targetUri] });
+                        setLikeButtonVisual(btn, true);
+                        notify("SpotCensor: добавлено в любимые треки");
+                    }
+                } catch (_) {
+                    Spicetify.showNotification("SpotCensor: не удалось обновить лайк", true);
+                }
+            });
+            widget.appendChild(btn);
+        } else if (btn.parentElement !== widget) {
+            widget.appendChild(btn);
+        }
+
+        btn.dataset.origUri = origUri;
+        let liked = false;
+        if (typeof LibraryAPI.contains === "function") {
+            try {
+                const res = await LibraryAPI.contains(origUri);
+                liked = Array.isArray(res) ? Boolean(res[0]) : Boolean(res);
+            } catch (_) {}
+        }
+        setLikeButtonVisual(btn, liked);
+    }
+
     function registerContextMenus() {
         const isTrackUri = (uris) =>
             Array.isArray(uris) && uris.length === 1 && typeof uris[0] === "string" && uris[0].startsWith("spotify:track:");
+        const isLocalMappedUri = (uris) =>
+            Array.isArray(uris) && uris.length === 1 && typeof uris[0] === "string" && uris[0].startsWith("spotify:local:") && Boolean(resolveOriginalUri(uris[0]));
+        const hasOriginalUri = (uris) =>
+            Array.isArray(uris) && uris.length === 1 && Boolean(resolveOriginalUri(uris[0]));
+
+        new Spicetify.ContextMenu.Item(
+            "SpotCensor: лайкнуть оригинал в Spotify",
+            async (uris) => {
+                const origUri = resolveOriginalUri(uris[0]);
+                const LibraryAPI = Spicetify.Platform && Spicetify.Platform.LibraryAPI;
+                if (!origUri || !LibraryAPI || typeof LibraryAPI.add !== "function") return;
+                try {
+                    await LibraryAPI.add({ uris: [origUri] });
+                    await syncLocalLikeButton();
+                    notify("SpotCensor: добавлено в любимые треки");
+                } catch (_) {
+                    Spicetify.showNotification("SpotCensor: не удалось поставить лайк", true);
+                }
+            },
+            isLocalMappedUri
+        ).register();
+
+        new Spicetify.ContextMenu.Item(
+            "SpotCensor: переключить на версию Spotify",
+            async (uris) => {
+                const origUri = resolveOriginalUri(uris[0]);
+                if (!origUri) return;
+                tempBypassUri = origUri;
+                tempBypassUntil = Date.now() + 10000;
+                if (typeof Spicetify.Player.playUri === "function") {
+                    await Spicetify.Player.playUri(origUri);
+                }
+            },
+            isLocalMappedUri
+        ).register();
 
         new Spicetify.ContextMenu.Item(
             "SpotCensor: игнорировать трек",
             async (uris) => {
+                const origUri = resolveOriginalUri(uris[0]);
+                if (!origUri) return;
                 try {
-                    await apiPost("/api/ignore", { uri: uris[0], ignore: true });
+                    await apiPost("/api/ignore", { uri: origUri, ignore: true });
                     Spicetify.showNotification("SpotCensor: трек добавлен в исключения");
+                    if (uris[0].startsWith("spotify:local:") && typeof Spicetify.Player.playUri === "function") {
+                        tempBypassUri = origUri;
+                        tempBypassUntil = Date.now() + 10000;
+                        await Spicetify.Player.playUri(origUri);
+                    }
                 } catch (_) {
                     Spicetify.showNotification("SpotCensor: служба не запущена", true);
                 }
             },
-            isTrackUri
+            hasOriginalUri
         ).register();
 
         new Spicetify.ContextMenu.Item(
@@ -795,6 +967,24 @@
                     Spicetify.showNotification("SpotCensor: подмена снова включена");
                 } catch (_) {
                     Spicetify.showNotification("SpotCensor: служба не запущена", true);
+                }
+            },
+            isTrackUri
+        ).register();
+
+        new Spicetify.ContextMenu.Item(
+            "SpotCensor: имя файла для Custom",
+            async (uris) => {
+                const id = uris[0].split(":")[2] || "";
+                if (!id) return;
+                const fileName = `${id}.mp3`;
+                try {
+                    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                        await navigator.clipboard.writeText(fileName);
+                    }
+                    Spicetify.showNotification(`Скопировано: ${fileName} (положите в папку Custom)`);
+                } catch (_) {
+                    Spicetify.showNotification(`Имя файла: ${fileName}`);
                 }
             },
             isTrackUri
@@ -856,6 +1046,20 @@
         }, 1000);
 
         document.addEventListener(
+            "click",
+            (e) => {
+                if (
+                    e.target &&
+                    typeof e.target.closest === "function" &&
+                    e.target.closest('[data-testid="control-button-skip-back"]')
+                ) {
+                    lastBackIntentAt = Date.now();
+                }
+            },
+            { capture: true, passive: true }
+        );
+
+        document.addEventListener(
             "mousedown",
             (e) => {
                 if (!daemonOnline || !enabled) return;
@@ -880,6 +1084,7 @@
         }, STATUS_POLL_MS);
 
         console.log("[SpotCensor] Extension initialized. Daemon online:", daemonOnline, "enabled:", enabled);
+        void syncLocalLikeButton();
         if (daemonOnline && Spicetify.Player.data && Spicetify.Player.data.item && Spicetify.Player.isPlaying()) {
             void onSongChange();
         }

@@ -16,6 +16,7 @@ pub struct AppPaths {
     pub tracks_dir: PathBuf,
     pub staging_dir: PathBuf,
     pub lyrics_dir: PathBuf,
+    pub custom_dir: PathBuf,
     pub db_cache_path: PathBuf,
     pub settings_path: PathBuf,
     pub overrides_path: PathBuf,
@@ -39,10 +40,12 @@ impl AppPaths {
         let tracks_dir = base_dir.join("Tracks");
         let staging_dir = base_dir.join("Staging");
         let lyrics_dir = base_dir.join("Lyrics");
+        let custom_dir = base_dir.join("Custom");
         fs::create_dir_all(&base_dir)?;
         fs::create_dir_all(&tracks_dir)?;
         fs::create_dir_all(&staging_dir)?;
         fs::create_dir_all(&lyrics_dir)?;
+        fs::create_dir_all(&custom_dir)?;
         Ok(Self {
             db_cache_path: base_dir.join("db_cache.json"),
             settings_path: base_dir.join("settings.json"),
@@ -53,6 +56,7 @@ impl AppPaths {
             tracks_dir,
             staging_dir,
             lyrics_dir,
+            custom_dir,
         })
     }
 }
@@ -65,6 +69,8 @@ pub struct Settings {
     pub port: u16,
     pub sync_interval_mins: u64,
     pub tag_suffix: bool,
+    pub max_cache_mb: u64,
+    pub quiet_mode: bool,
     pub extra_list_urls: Vec<String>,
 }
 
@@ -75,6 +81,8 @@ impl Default for Settings {
             port: 41957,
             sync_interval_mins: 30,
             tag_suffix: true,
+            max_cache_mb: 1024,
+            quiet_mode: false,
             extra_list_urls: Vec::new(),
         }
     }

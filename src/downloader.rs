@@ -30,6 +30,8 @@ pub struct ManifestEntry {
     pub local_artist: String,
     pub local_album: String,
     pub file_name: String,
+    #[serde(default)]
+    pub last_used_at: i64,
 }
 
 /// Desired Spotify-aligned metadata tags to stamp onto the downloaded MP3.
@@ -87,8 +89,17 @@ impl Downloader {
 
     /// Computes the local title/artist/album that will be written to ID3 tags.
     pub fn planned_tags(entry: &TrackEntry, req: &TagRequest<'_>) -> (String, String, String) {
+        Self::planned_tags_parts(&entry.title, &entry.artists, entry.album.as_deref(), req)
+    }
+
+    pub fn planned_tags_parts(
+        fallback_title: &str,
+        fallback_artists: &[String],
+        fallback_album: Option<&str>,
+        req: &TagRequest<'_>,
+    ) -> (String, String, String) {
         let base_title = if req.spotify_title.trim().is_empty() {
-            entry.title.trim()
+            fallback_title.trim()
         } else {
             req.spotify_title.trim()
         };
@@ -106,7 +117,7 @@ impl Downloader {
             .collect::<Vec<_>>()
             .join(", ");
         let local_artist = if sp_artist.is_empty() {
-            entry.artists.join(", ")
+            fallback_artists.join(", ")
         } else {
             sp_artist
         };
@@ -115,7 +126,7 @@ impl Downloader {
             .spotify_album
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or(entry.album.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or(fallback_album.map(str::trim).filter(|s| !s.is_empty()))
             .unwrap_or("SpotCensor")
             .to_string();
 
@@ -125,9 +136,26 @@ impl Downloader {
     /// Checks whether a track is already cached with the current version and matching tags.
     pub fn is_cached(&self, entry: &TrackEntry, req: &TagRequest<'_>) -> Option<PreparedTrack> {
         let (local_title, local_artist, local_album) = Self::planned_tags(entry, req);
-        let guard = self.manifest.lock().ok()?;
-        let item = guard.get(&entry.ym_id)?;
-        if item.url_version != entry.version || !is_safe_file_name(&item.file_name) {
+        self.is_cached_by_id(
+            &entry.ym_id,
+            entry.version.as_deref(),
+            &local_title,
+            &local_artist,
+            &local_album,
+        )
+    }
+
+    pub fn is_cached_by_id(
+        &self,
+        ym_id: &str,
+        expected_version: Option<&str>,
+        local_title: &str,
+        local_artist: &str,
+        local_album: &str,
+    ) -> Option<PreparedTrack> {
+        let mut guard = self.manifest.lock().ok()?;
+        let item = guard.get_mut(ym_id)?;
+        if item.url_version.as_deref() != expected_version || !is_safe_file_name(&item.file_name) {
             return None;
         }
         let file_path = self.paths.tracks_dir.join(&item.file_name);
@@ -143,28 +171,130 @@ impl Downloader {
             return None;
         }
 
-        Some(PreparedTrack {
-            ym_id: entry.ym_id.clone(),
+        let result = PreparedTrack {
+            ym_id: ym_id.to_string(),
             local_title: item.local_title.clone(),
             local_artist: item.local_artist.clone(),
             local_album: item.local_album.clone(),
             already_cached: true,
-        })
+        };
+        let now = now_unix_secs();
+        if now - item.last_used_at >= 60 {
+            item.last_used_at = now;
+            let _ = save_json_atomic(&self.paths.manifest_path, &*guard);
+        }
+        Some(result)
     }
 
-    /// Returns the number of cached MP3 files currently in `tracks_dir`.
-    pub fn cached_file_count(&self) -> usize {
-        fs::read_dir(&self.paths.tracks_dir)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+    /// Returns `(count, total_bytes)` of `.mp3` files currently in `tracks_dir`.
+    pub fn cache_stats(&self) -> (usize, u64) {
+        let mut count = 0usize;
+        let mut total_bytes = 0u64;
+        for entry in fs::read_dir(&self.paths.tracks_dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+            {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        count += 1;
+                        total_bytes = total_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        (count, total_bytes)
+    }
+
+    /// Evicts oldest-used `.mp3` files if total cache size exceeds `max_cache_mb` (0 = unlimited).
+    pub fn enforce_cache_limit(&self, max_cache_mb: u64, logger: &Logger) -> usize {
+        if max_cache_mb == 0 {
+            return 0;
+        }
+        let limit_bytes = max_cache_mb.saturating_mul(1024 * 1024);
+        let now = now_unix_secs();
+
+        let last_used_by_file: HashMap<String, i64> = self
+            .manifest
+            .lock()
+            .map(|guard| {
+                guard
+                    .values()
+                    .filter(|m| m.last_used_at > 0)
+                    .map(|m| (m.file_name.clone(), m.last_used_at))
+                    .collect()
             })
-            .count()
+            .unwrap_or_default();
+
+        let mut total_bytes = 0u64;
+        let mut entries: Vec<(String, std::path::PathBuf, u64, i64)> = Vec::new();
+        for dir_entry in fs::read_dir(&self.paths.tracks_dir).into_iter().flatten().flatten() {
+            let path = dir_entry.path();
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mp3"))
+            {
+                continue;
+            }
+            let Ok(meta) = dir_entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            total_bytes = total_bytes.saturating_add(len);
+            let file_name = dir_entry.file_name().to_string_lossy().into_owned();
+            let last_used = last_used_by_file
+                .get(&file_name)
+                .copied()
+                .unwrap_or_else(|| {
+                    meta.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs() as i64)
+                });
+            entries.push((file_name, path, len, last_used));
+        }
+
+        if total_bytes <= limit_bytes {
+            return 0;
+        }
+
+        entries.sort_by_key(|(_, _, _, ts)| *ts);
+
+        let mut removed_files = Vec::new();
+        for (file_name, path, len, ts) in entries {
+            if total_bytes <= limit_bytes {
+                break;
+            }
+            if now - ts < 120 {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(len);
+                removed_files.push(file_name);
+            }
+        }
+
+        if !removed_files.is_empty() {
+            if let Ok(mut guard) = self.manifest.lock() {
+                let removed_set: std::collections::HashSet<&str> =
+                    removed_files.iter().map(String::as_str).collect();
+                guard.retain(|_, v| !removed_set.contains(v.file_name.as_str()));
+                let _ = save_json_atomic(&self.paths.manifest_path, &*guard);
+            }
+            logger.info(&format!(
+                "LRU cache prune: removed {} file(s) to stay under {} MB limit.",
+                removed_files.len(),
+                max_cache_mb
+            ));
+        }
+
+        removed_files.len()
     }
 
     /// Deletes all cached MP3 files and clears `downloaded.json`.
@@ -320,6 +450,7 @@ impl Downloader {
                     local_artist: local_artist.clone(),
                     local_album: local_album.clone(),
                     file_name,
+                    last_used_at: now_unix_secs(),
                 },
             );
             if let Err(e) = save_json_atomic(&self.paths.manifest_path, &*guard) {
@@ -329,6 +460,94 @@ impl Downloader {
 
         Ok(PreparedTrack {
             ym_id: entry.ym_id.clone(),
+            local_title,
+            local_artist,
+            local_album,
+            already_cached: false,
+        })
+    }
+
+    /// Computes a deterministic version token for a user-supplied custom MP3 file.
+    pub fn custom_file_version(source_path: &Path) -> Result<(u64, String), SpotCensorError> {
+        let meta = fs::metadata(source_path)?;
+        let len = meta.len();
+        if len == 0 || len > 64 * 1024 * 1024 {
+            return Err(SpotCensorError::InvalidAudio(
+                "custom MP3 size must be between 1 byte and 64 MiB".to_string(),
+            ));
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        Ok((len, format!("custom:{len}:{mtime}")))
+    }
+
+    /// Validates, tags, and stages a local custom MP3 from `%LOCALAPPDATA%\SpotCensor\Custom\`.
+    pub fn prepare_from_local_file(
+        &self,
+        custom_key: &str,
+        source_path: &Path,
+        req: &TagRequest<'_>,
+        logger: &Logger,
+    ) -> Result<PreparedTrack, SpotCensorError> {
+        let (_, ver) = Self::custom_file_version(source_path)?;
+        let ym_id = format!("custom_{}", sanitize_id(custom_key));
+        let track_lock = self.lock_for_track(&ym_id);
+        let _guard = match track_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let (local_title, local_artist, local_album) =
+            Self::planned_tags_parts(custom_key, &[], None, req);
+
+        if let Some(cached) = self.is_cached_by_id(
+            &ym_id,
+            Some(&ver),
+            &local_title,
+            &local_artist,
+            &local_album,
+        ) {
+            return Ok(cached);
+        }
+
+        let file_name = format!("sc_{}.mp3", sanitize_id(&ym_id));
+        let final_path = self.paths.tracks_dir.join(&file_name);
+        let tmp_path = self.paths.staging_dir.join(format!("{file_name}.tmp"));
+
+        let bytes = fs::read(source_path)?;
+        validate_mp3_magic(&bytes)?;
+        fs::write(&tmp_path, &bytes)?;
+
+        if let Err(err) = write_id3_v23(&tmp_path, &local_title, &local_artist, &local_album, None) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        replace_file(&tmp_path, &final_path)?;
+
+        if let Ok(mut guard) = self.manifest.lock() {
+            guard.insert(
+                ym_id.clone(),
+                ManifestEntry {
+                    url_version: Some(ver),
+                    local_title: local_title.clone(),
+                    local_artist: local_artist.clone(),
+                    local_album: local_album.clone(),
+                    file_name,
+                    last_used_at: now_unix_secs(),
+                },
+            );
+            if let Err(e) = save_json_atomic(&self.paths.manifest_path, &*guard) {
+                logger.warn(&format!("Failed to persist downloaded.json: {e}"));
+            }
+        }
+
+        logger.info(&format!("Prepared custom local MP3 for {ym_id}"));
+        Ok(PreparedTrack {
+            ym_id,
             local_title,
             local_artist,
             local_album,
@@ -511,7 +730,11 @@ fn parse_content_range_total(header: &str) -> Option<u64> {
     }
 }
 
-fn is_safe_file_name(name: &str) -> bool {
+fn now_unix_secs() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+pub fn is_safe_file_name(name: &str) -> bool {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
         return false;
     }
@@ -635,5 +858,90 @@ mod tests {
         assert!(!is_safe_file_name("..\\secret.mp3"));
         assert!(!is_safe_file_name("sub/track.mp3"));
         assert!(!is_safe_file_name("C:\\Windows\\win.ini"));
+    }
+
+    #[test]
+    fn enforce_cache_limit_evicts_oldest_files_first() {
+        let dir = std::env::temp_dir().join(format!("spotcensor_lru_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_base_dir(dir.clone()).expect("temp paths");
+        let logger = Logger::new(paths.log_path.clone());
+        let dl = Downloader::new(paths.clone()).expect("downloader");
+
+        let one_mb = vec![0xFFu8; 1024 * 1024];
+        fs::write(paths.tracks_dir.join("sc_old.mp3"), &one_mb).expect("write old");
+        fs::write(paths.tracks_dir.join("sc_new.mp3"), &one_mb).expect("write new");
+
+        let now = now_unix_secs();
+        {
+            let mut guard = dl.manifest.lock().expect("manifest lock");
+            guard.insert(
+                "old".to_string(),
+                ManifestEntry {
+                    url_version: None,
+                    local_title: "Old (*)".to_string(),
+                    local_artist: "A".to_string(),
+                    local_album: "Alb".to_string(),
+                    file_name: "sc_old.mp3".to_string(),
+                    last_used_at: now - 600,
+                },
+            );
+            guard.insert(
+                "new".to_string(),
+                ManifestEntry {
+                    url_version: None,
+                    local_title: "New (*)".to_string(),
+                    local_artist: "B".to_string(),
+                    local_album: "Alb".to_string(),
+                    file_name: "sc_new.mp3".to_string(),
+                    last_used_at: now - 300,
+                },
+            );
+        }
+
+        let evicted = dl.enforce_cache_limit(1, &logger);
+        assert_eq!(evicted, 1);
+        assert!(!paths.tracks_dir.join("sc_old.mp3").exists());
+        assert!(paths.tracks_dir.join("sc_new.mp3").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_from_local_file_tags_and_caches_custom_mp3() {
+        let dir = std::env::temp_dir().join(format!("spotcensor_custom_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_base_dir(dir.clone()).expect("temp paths");
+        let logger = Logger::new(paths.log_path.clone());
+        let dl = Downloader::new(paths.clone()).expect("downloader");
+
+        let src_mp3 = paths.custom_dir.join("custom_track.mp3");
+        let mut frame = vec![0u8; 417];
+        frame[0] = 0xFF;
+        frame[1] = 0xFB;
+        frame[2] = 0x90;
+        frame[3] = 0x00;
+        fs::write(&src_mp3, &frame).expect("write custom mp3");
+
+        let artists = vec!["TestArtist".to_string()];
+        let req = TagRequest {
+            spotify_title: "TestTrack",
+            spotify_artists: &artists,
+            spotify_album: Some("TestAlbum"),
+            tag_suffix: true,
+        };
+
+        let first = dl
+            .prepare_from_local_file("track123", &src_mp3, &req, &logger)
+            .expect("first prepare");
+        assert!(!first.already_cached);
+        assert_eq!(first.local_title, "TestTrack (*)");
+
+        let second = dl
+            .prepare_from_local_file("track123", &src_mp3, &req, &logger)
+            .expect("second prepare");
+        assert!(second.already_cached);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

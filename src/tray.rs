@@ -1,7 +1,12 @@
 use std::ffi::c_void;
+use std::fs;
 use std::mem::{size_of, zeroed};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
+use std::thread;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
@@ -11,34 +16,41 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
 use windows_sys::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+    NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    KillTimer, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, ICONINFO,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NCDESTROY,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP,
+    WM_NCDESTROY, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::state::AppState;
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+const WM_PATCH_DONE: u32 = WM_APP + 2;
 const TIMER_REFRESH_ID: usize = 1;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "SpotCensor";
 
 const CMD_STATUS_HEADER: usize = 1000;
 const CMD_TOGGLE_ENABLED: usize = 1001;
-const CMD_SYNC_NOW: usize = 1002;
-const CMD_OPEN_TRACKS: usize = 1003;
-const CMD_OPEN_LOG: usize = 1004;
-const CMD_TOGGLE_AUTOSTART: usize = 1005;
-const CMD_CLEAR_CACHE: usize = 1006;
-const CMD_EXIT: usize = 1007;
+const CMD_TOGGLE_TAG_SUFFIX: usize = 1002;
+const CMD_TOGGLE_QUIET_MODE: usize = 1003;
+const CMD_CYCLE_CACHE_LIMIT: usize = 1004;
+const CMD_SYNC_NOW: usize = 1005;
+const CMD_REPAIR_PATCH: usize = 1006;
+const CMD_OPEN_TRACKS: usize = 1007;
+const CMD_OPEN_CUSTOM: usize = 1008;
+const CMD_OPEN_LOG: usize = 1009;
+const CMD_TOGGLE_AUTOSTART: usize = 1010;
+const CMD_CLEAR_CACHE: usize = 1011;
+const CMD_EXIT: usize = 1012;
 
 struct TrayContext {
     state: Arc<AppState>,
@@ -265,6 +277,117 @@ fn notify_icon(hwnd: HWND, msg: u32, icon: HICON, tooltip: &str) {
     }
 }
 
+fn show_balloon(hwnd: HWND, icon: HICON, title: &str, body: &str, warning: bool) {
+    // SAFETY: zeroed `NOTIFYICONDATAW` initialized with exact struct size.
+    let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_INFO;
+    nid.hIcon = icon;
+    nid.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO };
+    copy_wide_fixed(title, &mut nid.szInfoTitle);
+    copy_wide_fixed(body, &mut nid.szInfo);
+    // SAFETY: `nid` points to valid initialized struct for `Shell_NotifyIconW`.
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn is_spicetify_patch_missing() -> bool {
+    let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) else {
+        return false;
+    };
+    let spotify_exe = appdata.join("Spotify").join("Spotify.exe");
+    let patched_ext = appdata
+        .join("Spotify")
+        .join("Apps")
+        .join("xpui")
+        .join("extensions")
+        .join("spotcensor.js");
+    spotify_exe.exists() && !patched_ext.exists()
+}
+
+fn repair_spicetify_patch(state: Arc<AppState>, hwnd_raw: isize) {
+    thread::spawn(move || {
+        let ok = run_spicetify_repair(&state);
+        // SAFETY: `hwnd_raw` is our tray message window handle; `PostMessageW` is thread-safe.
+        unsafe {
+            PostMessageW(hwnd_raw as HWND, WM_PATCH_DONE, usize::from(ok), 0);
+        }
+    });
+}
+
+fn run_spicetify_repair(state: &AppState) -> bool {
+    let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        state.logger.error("Spicetify repair failed: LOCALAPPDATA not set.");
+        return false;
+    };
+    let Some(app_data) = std::env::var_os("APPDATA").map(PathBuf::from) else {
+        state.logger.error("Spicetify repair failed: APPDATA not set.");
+        return false;
+    };
+
+    if let Some(exe_path) = current_exe_path() {
+        if let Some(app_dir) = PathBuf::from(exe_path).parent() {
+            let ext_src = app_dir.join("extension").join("spotcensor.js");
+            if ext_src.exists() {
+                let ext_dir = app_data.join("spicetify").join("Extensions");
+                let _ = fs::create_dir_all(&ext_dir);
+                let _ = fs::copy(&ext_src, ext_dir.join("spotcensor.js"));
+            }
+        }
+    }
+
+    let spicetify_exe = local_app.join("spicetify").join("spicetify.exe");
+    if !spicetify_exe.exists() {
+        state
+            .logger
+            .error("Spicetify repair failed: spicetify.exe not found.");
+        return false;
+    }
+
+    state.logger.info("Running spicetify -n apply...");
+    let _ = Command::new(&spicetify_exe)
+        .args(["config", "extensions", "spotcensor.js"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    match Command::new(&spicetify_exe)
+        .args(["-n", "apply"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            state.logger.info("Spicetify patch repaired successfully.");
+            true
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            state
+                .logger
+                .error(&format!("spicetify -n apply failed ({}): {}", out.status, err.trim()));
+            false
+        }
+        Err(err) => {
+            state
+                .logger
+                .error(&format!("Failed to launch spicetify.exe: {err}"));
+            false
+        }
+    }
+}
+
+fn format_cache_limit_label(max_mb: u64) -> String {
+    match max_mb {
+        0 => "Лимит кэша: Без лимита".to_string(),
+        512 => "Лимит кэша: 512 МБ".to_string(),
+        1024 => "Лимит кэша: 1 ГБ".to_string(),
+        2048 => "Лимит кэша: 2 ГБ".to_string(),
+        other => format!("Лимит кэша: {other} МБ"),
+    }
+}
+
 fn refresh_tray(hwnd: HWND, ctx: &mut TrayContext, force: bool) {
     let (enabled, _, tooltip) = build_status_text(&ctx.state);
     if !force && enabled == ctx.last_enabled && tooltip == ctx.last_tooltip {
@@ -283,6 +406,11 @@ fn refresh_tray(hwnd: HWND, ctx: &mut TrayContext, force: bool) {
 fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
     let (enabled, header, _) = build_status_text(&ctx.state);
     let autostart = is_autostart_enabled();
+    let tag_suffix = ctx.state.is_tag_suffix();
+    let quiet_mode = ctx.state.is_quiet_mode();
+    let max_cache_mb = ctx.state.max_cache_mb();
+    let (cached_count, cached_bytes) = ctx.state.downloader.cache_stats();
+    let cached_mb = (cached_bytes as f64) / (1024.0 * 1024.0);
 
     // SAFETY: Win32 popup menu creation, cursor query, and modal menu tracking.
     unsafe {
@@ -299,11 +427,32 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
         let label_enabled = to_wide("Включено");
         AppendMenuW(menu, MF_STRING | enabled_flag, CMD_TOGGLE_ENABLED, label_enabled.as_ptr());
 
+        let suffix_flag = if tag_suffix { MF_CHECKED } else { MF_UNCHECKED };
+        let label_suffix = to_wide("Показывать (*) в названии");
+        AppendMenuW(menu, MF_STRING | suffix_flag, CMD_TOGGLE_TAG_SUFFIX, label_suffix.as_ptr());
+
+        let quiet_flag = if quiet_mode { MF_CHECKED } else { MF_UNCHECKED };
+        let label_quiet = to_wide("Тихий режим (без уведомлений)");
+        AppendMenuW(menu, MF_STRING | quiet_flag, CMD_TOGGLE_QUIET_MODE, label_quiet.as_ptr());
+
+        let label_limit = to_wide(&format_cache_limit_label(max_cache_mb));
+        AppendMenuW(menu, MF_STRING, CMD_CYCLE_CACHE_LIMIT, label_limit.as_ptr());
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
         let label_sync = to_wide("Обновить базу сейчас");
         AppendMenuW(menu, MF_STRING, CMD_SYNC_NOW, label_sync.as_ptr());
 
+        let label_repair = to_wide("Починить патч Spicetify");
+        AppendMenuW(menu, MF_STRING, CMD_REPAIR_PATCH, label_repair.as_ptr());
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
         let label_tracks = to_wide("Открыть папку треков");
         AppendMenuW(menu, MF_STRING, CMD_OPEN_TRACKS, label_tracks.as_ptr());
+
+        let label_custom = to_wide("Открыть папку Custom");
+        AppendMenuW(menu, MF_STRING, CMD_OPEN_CUSTOM, label_custom.as_ptr());
 
         let label_log = to_wide("Открыть журнал");
         AppendMenuW(menu, MF_STRING, CMD_OPEN_LOG, label_log.as_ptr());
@@ -312,7 +461,9 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
         let label_auto = to_wide("Автозапуск с Windows");
         AppendMenuW(menu, MF_STRING | auto_flag, CMD_TOGGLE_AUTOSTART, label_auto.as_ptr());
 
-        let label_clear = to_wide("Очистить кэш треков");
+        let label_clear = to_wide(&format!(
+            "Очистить кэш треков ({cached_count} шт., {cached_mb:.0} МБ)"
+        ));
         AppendMenuW(menu, MF_STRING, CMD_CLEAR_CACHE, label_clear.as_ptr());
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -354,6 +505,35 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             0
         }
+        WM_PATCH_DONE => {
+            if !ptr.is_null() {
+                // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
+                let ctx = unsafe { &*ptr };
+                let icon = if ctx.last_enabled {
+                    ctx.icon_active
+                } else {
+                    ctx.icon_paused
+                };
+                if wparam != 0 {
+                    show_balloon(
+                        hwnd,
+                        icon,
+                        "SpotCensor",
+                        "Патч Spicetify восстановлен. Перезапустите Spotify (Ctrl+Shift+R).",
+                        false,
+                    );
+                } else {
+                    show_balloon(
+                        hwnd,
+                        icon,
+                        "SpotCensor",
+                        "Не удалось восстановить патч Spicetify. Подробности в журнале.",
+                        true,
+                    );
+                }
+            }
+            0
+        }
         WM_TIMER => {
             if wparam == TIMER_REFRESH_ID && !ptr.is_null() {
                 // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
@@ -372,12 +552,28 @@ unsafe extern "system" fn tray_wnd_proc(
                         ctx.state.toggle_enabled();
                         refresh_tray(hwnd, ctx, true);
                     }
+                    CMD_TOGGLE_TAG_SUFFIX => {
+                        ctx.state.toggle_tag_suffix();
+                    }
+                    CMD_TOGGLE_QUIET_MODE => {
+                        ctx.state.toggle_quiet_mode();
+                    }
+                    CMD_CYCLE_CACHE_LIMIT => {
+                        ctx.state.cycle_max_cache_mb();
+                    }
                     CMD_SYNC_NOW => {
-                        ctx.state.trigger_sync();
+                        ctx.state.trigger_force_sync();
                         refresh_tray(hwnd, ctx, true);
+                    }
+                    CMD_REPAIR_PATCH => {
+                        repair_spicetify_patch(Arc::clone(&ctx.state), hwnd as isize);
                     }
                     CMD_OPEN_TRACKS => {
                         let path = ctx.state.paths.tracks_dir.to_string_lossy().into_owned();
+                        shell_open("explore", &path);
+                    }
+                    CMD_OPEN_CUSTOM => {
+                        let path = ctx.state.paths.custom_dir.to_string_lossy().into_owned();
                         shell_open("explore", &path);
                     }
                     CMD_OPEN_LOG => {
@@ -496,6 +692,7 @@ pub fn run_tray_loop(state: Arc<AppState>) -> anyhow::Result<()> {
     let icon_paused = build_tray_icon(false);
     let (enabled, _, tooltip) = build_status_text(&state);
 
+    let state_for_check = Arc::clone(&state);
     let ctx = Box::new(TrayContext {
         state,
         icon_active,
@@ -512,6 +709,19 @@ pub fn run_tray_loop(state: Arc<AppState>) -> anyhow::Result<()> {
 
     let initial_icon = if enabled { icon_active } else { icon_paused };
     notify_icon(hwnd, NIM_ADD, initial_icon, &tooltip);
+
+    if is_spicetify_patch_missing() {
+        state_for_check
+            .logger
+            .warn("Spicetify patch missing in Spotify xpui (Spotify may have updated).");
+        show_balloon(
+            hwnd,
+            initial_icon,
+            "SpotCensor",
+            "Spotify обновился — выберите «Починить патч Spicetify» в меню трея.",
+            true,
+        );
+    }
 
     // SAFETY: starts periodic timer on our message window to refresh tray status.
     unsafe {
