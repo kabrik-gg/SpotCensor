@@ -1906,6 +1906,85 @@
         }
     }
 
+    async function tryRecoverViaSoundCloud(candidate, opId, saveToCustom = true) {
+        if (!candidate) return { ok: false, res: null };
+        if (!daemonOnline) {
+            await fetchStatus();
+        }
+        if (!daemonOnline) {
+            return { ok: false, res: null };
+        }
+
+        const artists = splitArtists(candidate.artist || "");
+        const title = stripSuffix(candidate.title || "");
+        const uri = typeof candidate.uri === "string" ? candidate.uri : "";
+        if (!title && !uri) {
+            return { ok: false, res: null };
+        }
+
+        let res;
+        try {
+            res = await apiPost("/api/soundcloud/prepare", {
+                uri,
+                title,
+                artists,
+                album: candidate.album || null,
+                durationMs: candidate.durationMs || null,
+                saveToCustom: Boolean(saveToCustom),
+            });
+        } catch (_) {
+            daemonOnline = false;
+            return { ok: false, res: null };
+        }
+
+        if (opId !== null && opId !== unavailableRecoveryOpId) {
+            return { ok: false, res };
+        }
+        if (!res || !res.ready || !res.localTitle || !res.localArtist) {
+            return { ok: false, res };
+        }
+
+        try {
+            await ensureLocalFilesReady(tracksDir);
+            const localTrack = await waitForLocalTrack(res.localTitle, res.localArtist);
+            if (!localTrack) {
+                return { ok: false, res };
+            }
+            if (opId !== null && opId !== unavailableRecoveryOpId) {
+                return { ok: false, res };
+            }
+
+            const label = formatTrackLabel({ artist: artists.join(", "), title }) || formatTrackLabel(res);
+            if (uri.startsWith("spotify:track:")) {
+                rememberOriginalTrackId(localTrack.uri, uri, title, artists.join(", "));
+            }
+            if (candidate.coverUrl) {
+                rememberOriginalCoverUrl(localTrack.uri, title, artists.join(", "), candidate.coverUrl);
+            }
+            if (typeof window.__spotcensorWaveRegisterReplacement === "function") {
+                try {
+                    window.__spotcensorWaveRegisterReplacement(uri, localTrack.uri);
+                } catch (_) {}
+            }
+
+            lastHandledUri = uri || localTrack.uri;
+            lastHandledAt = Date.now();
+            const swapped = await swapToLocalTrack(localTrack.uri);
+            if (swapped && !Spicetify.Player.isPlaying()) {
+                Spicetify.Player.play();
+            }
+            if (swapped) {
+                extLog(
+                    "info",
+                    `[EXT] Replaced track via SoundCloud: ${label || uri} -> sc:${res.scTitle || ""} (${localTrack.uri})`
+                );
+            }
+            return { ok: swapped, res };
+        } catch (_) {
+            return { ok: false, res };
+        }
+    }
+
     async function runUnavailableRecovery(initialCandidate, opId) {
         let candidate = enrichCandidateWithCache(initialCandidate);
         if (!candidate) return;
@@ -1951,14 +2030,11 @@
             relinkBlacklist.add(relink.uri);
         }
 
-        if (candidate.uri && candidate.uri.startsWith("spotify:track:")) {
-            if (typeof window.__spotcensorWaveMarkUnavailable === "function") {
-                try {
-                    window.__spotcensorWaveMarkUnavailable(candidate.uri);
-                } catch (_) {}
-            }
-            const label = formatTrackLabel(candidate) || candidate.uri;
-            extLog("info", `[EXT] Track unrecoverable, blocked in Wave: ${label} (${candidate.uri})`);
+        if (opId !== unavailableRecoveryOpId) return;
+        const scAttempt = await tryRecoverViaSoundCloud(candidate, opId, true);
+        if (scAttempt.ok) {
+            const label = formatTrackLabel(candidate) || (scAttempt.res && scAttempt.res.scTitle) || "";
+            notify(`SpotCensor: найдено на SoundCloud (${label})`);
         }
     }
 
@@ -2368,6 +2444,54 @@
                     Spicetify.showNotification("SpotCensor: подмена снова включена");
                 } catch (_) {
                     Spicetify.showNotification("SpotCensor: служба не запущена", true);
+                }
+            },
+            isTrackUri
+        ).register();
+
+        new Spicetify.ContextMenu.Item(
+            "SpotCensor: найти оригинал (SoundCloud)",
+            async (uris) => {
+                const targetUri = uris[0];
+                if (!targetUri) return;
+                let candidate = null;
+                const currentItem = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
+                if (currentItem && currentItem.uri === targetUri) {
+                    const meta = extractTrackMeta(currentItem);
+                    if (meta) {
+                        candidate = {
+                            uri: meta.uri,
+                            title: meta.title,
+                            artist: meta.artists.join(", "),
+                            album: meta.album || "",
+                            durationMs: meta.durationMs || 0,
+                            coverUrl: extractCoverUrl(currentItem),
+                        };
+                    }
+                }
+                if (!candidate || !candidate.title || !candidate.artist) {
+                    const fetched = await fetchTrackLabelByUri(targetUri);
+                    if (fetched) {
+                        candidate = {
+                            uri: targetUri,
+                            title: fetched.title || "",
+                            artist: fetched.artist || "",
+                            album: fetched.album || "",
+                            durationMs: fetched.durationMs || 0,
+                        };
+                    }
+                }
+                if (!candidate || !candidate.title) {
+                    Spicetify.showNotification("SpotCensor: не удалось получить метаданные трека", true);
+                    return;
+                }
+
+                Spicetify.showNotification("SpotCensor: ищу оригинал на SoundCloud...");
+                const result = await tryRecoverViaSoundCloud(candidate, null, true);
+                if (result.ok) {
+                    Spicetify.showNotification("SpotCensor: оригинал загружен с SoundCloud и сохранён в Custom");
+                } else {
+                    Spicetify.showNotification("SpotCensor: оригинал на SoundCloud не найден", true);
                 }
             },
             isTrackUri

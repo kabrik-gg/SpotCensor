@@ -16,6 +16,7 @@ pub const DEFAULT_LIST_URLS: &[&str] = &[
     "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json",
     "https://raw.githubusercontent.com/seuyh/FckCensorDataAdditional/main/list_v2.json",
     "https://raw.githubusercontent.com/gagayhhad-tech/ym-liberty-db/main/list.json",
+    "https://github.com/Mag1c3R/Yandex-Music-UnCensored-Tracks/tree/main/tracks",
 ];
 const YM_TRACKS_API_URL: &str = "https://api.music.yandex.net/tracks";
 const COMPAT_VERSION: &str = "2.0.0";
@@ -583,6 +584,127 @@ pub fn github_raw_to_jsdelivr_mirrors(url: &str) -> Vec<String> {
         .collect()
 }
 
+/// Parses `https://github.com/<owner>/<repo>/tree/<branch>/<dir_path>` into its components.
+fn parse_github_tree_url(url: &str) -> Option<(String, String, String, String)> {
+    let trimmed = url.trim();
+    let without_query = trimmed.split(['?', '#']).next()?.trim_end_matches('/');
+    let after_scheme = without_query.strip_prefix("https://")?;
+    let (host, path) = after_scheme.split_once('/')?;
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 5 || segs[2] != "tree" {
+        return None;
+    }
+    let owner = segs[0];
+    let repo = segs[1];
+    let branch = segs[3];
+    let dir_segs = &segs[4..];
+    if [owner, repo, branch]
+        .iter()
+        .chain(dir_segs.iter())
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return None;
+    }
+    Some((
+        owner.to_string(),
+        repo.to_string(),
+        branch.to_string(),
+        dir_segs.join("/"),
+    ))
+}
+
+/// Parses a GitHub directory HTML listing (`https://github.com/.../tree/<branch>/<dir>`)
+/// containing numeric audio filenames such as `<ym_id>.mp3` or `<ym_id>.m4a`.
+pub fn parse_github_tree_source(url: &str, html: &str) -> Result<ParsedListV2, SpotCensorError> {
+    let Some((owner, repo, branch, dir_path)) = parse_github_tree_url(url) else {
+        return Err(SpotCensorError::Http(
+            "invalid GitHub tree URL".to_string(),
+        ));
+    };
+
+    let needle = format!("{dir_path}/");
+    let bytes = html.as_bytes();
+    let mut seen = HashSet::new();
+    let mut audio = Vec::new();
+    let mut search_from = 0usize;
+
+    while let Some(rel) = html[search_from..].find(&needle) {
+        let after = search_from + rel + needle.len();
+        search_from = after;
+
+        let mut digit_end = after;
+        while digit_end < bytes.len() && bytes[digit_end].is_ascii_digit() && digit_end - after < 15 {
+            digit_end += 1;
+        }
+        let digit_len = digit_end - after;
+        if digit_len == 0 || digit_len > 15 || (digit_end < bytes.len() && bytes[digit_end].is_ascii_digit()) {
+            continue;
+        }
+        if bytes.len().saturating_sub(digit_end) < 4 {
+            continue;
+        }
+        let ext_slice = &html[digit_end..digit_end + 4];
+        let ext_lower = if ext_slice.eq_ignore_ascii_case(".mp3") {
+            "mp3"
+        } else if ext_slice.eq_ignore_ascii_case(".m4a") {
+            "m4a"
+        } else {
+            continue;
+        };
+
+        let end_pos = digit_end + 4;
+        if end_pos < bytes.len() {
+            let next_b = bytes[end_pos];
+            if next_b.is_ascii_alphanumeric() || matches!(next_b, b'/' | b'-' | b'_' | b'.') {
+                continue;
+            }
+        }
+
+        let ym_id = &html[after..digit_end];
+        if !seen.insert(ym_id.to_string()) {
+            continue;
+        }
+
+        let audio_url = format!(
+            "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{dir_path}/{ym_id}.{ext_lower}"
+        );
+        if !is_safe_public_http_url(&audio_url) {
+            continue;
+        }
+
+        audio.push(ParsedAudioEntry {
+            ym_id: ym_id.to_string(),
+            audio_url,
+            fallback_urls: Vec::new(),
+            version: None,
+            duration_ms: None,
+        });
+    }
+
+    if audio.is_empty() {
+        return Err(SpotCensorError::Http(
+            "no audio tracks found in GitHub tree listing".to_string(),
+        ));
+    }
+
+    Ok(ParsedListV2 {
+        audio,
+        embedded_meta: HashMap::new(),
+        lyrics_urls: HashMap::new(),
+    })
+}
+
+fn parse_source_for_url(url: &str, body: &str) -> Result<ParsedListV2, SpotCensorError> {
+    if parse_github_tree_url(url).is_some() {
+        parse_github_tree_source(url, body)
+    } else {
+        parse_source_list(body)
+    }
+}
+
 /// Parses either a `list_v2.json` (`sources`) or a flat `ym-liberty-db` `list.json` (`tracks`).
 pub fn parse_source_list(json_str: &str) -> Result<ParsedListV2, SpotCensorError> {
     let value: Value = serde_json::from_str(json_str)?;
@@ -988,7 +1110,7 @@ fn sync_database_inner(
                 let parsed_res = resp
                     .into_string()
                     .map_err(|e| SpotCensorError::Http(e.to_string()))
-                    .and_then(|body| parse_source_list(&body));
+                    .and_then(|body| parse_source_for_url(url, &body));
                 match parsed_res {
                     Ok(parsed_one) => {
                         logger.info(&format!(
@@ -1471,5 +1593,30 @@ mod tests {
         let merged = merge_parsed_lists_with_latency(vec![cloned], &cache.host_latency_ms);
         assert_eq!(merged.audio.len(), 1);
         assert_eq!(merged.audio[0].ym_id, "123");
+    }
+
+    #[test]
+    fn parses_github_tree_source_with_dedup_and_extensions() {
+        let url = "https://github.com/Mag1c3R/Yandex-Music-UnCensored-Tracks/tree/main/tracks";
+        let html = r#"
+            {"name":"107773575.mp3","path":"tracks/107773575.mp3"}
+            <a href="/Mag1c3R/Yandex-Music-UnCensored-Tracks/blob/main/tracks/107773575.mp3">107773575.mp3</a>
+            {"name":"148490042.M4A","path":"tracks/148490042.M4A"}
+            {"name":"readme.txt","path":"tracks/readme.txt"}
+            {"name":"123abc.mp3","path":"tracks/123abc.mp3"}
+            {"name":"9999999999999999.mp3","path":"tracks/9999999999999999.mp3"}
+        "#;
+        let parsed = parse_github_tree_source(url, html).expect("github tree parses");
+        assert_eq!(parsed.audio.len(), 2);
+        assert_eq!(parsed.audio[0].ym_id, "107773575");
+        assert_eq!(
+            parsed.audio[0].audio_url,
+            "https://raw.githubusercontent.com/Mag1c3R/Yandex-Music-UnCensored-Tracks/main/tracks/107773575.mp3"
+        );
+        assert_eq!(parsed.audio[1].ym_id, "148490042");
+        assert_eq!(
+            parsed.audio[1].audio_url,
+            "https://raw.githubusercontent.com/Mag1c3R/Yandex-Music-UnCensored-Tracks/main/tracks/148490042.m4a"
+        );
     }
 }

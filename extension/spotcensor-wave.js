@@ -4,9 +4,6 @@
   const STYLE_ID = "spotcensor-wave-styles";
   const GRID_CLASS = "scw-has-wave-sidebar";
   const COLLAPSE_STORAGE_KEY = "spotcensor_wave_collapsed";
-  const WAVE_UNAVAILABLE_STORAGE_KEY = "spotcensor_wave_unavailable_v1";
-  const WAVE_UNAVAILABLE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-  const WAVE_UNAVAILABLE_MAX = 1000;
   const REFILL_THRESHOLD = 5;
   const BATCH_SIZE = 15;
   const SEED_PLAYLIST_ENDPOINT =
@@ -106,82 +103,6 @@
   const sessionClusterBoost = new Map();
   const sessionChannelDelta = new Map();
   const trackMetaByUri = new Map();
-  const unavailableUriMap = new Map();
-
-  function saveUnavailableUris() {
-    try {
-      const entries = Array.from(unavailableUriMap.entries())
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, WAVE_UNAVAILABLE_MAX);
-      const obj = {};
-      for (const [uri, ts] of entries) {
-        obj[uri] = ts;
-      }
-      localStorage.setItem(WAVE_UNAVAILABLE_STORAGE_KEY, JSON.stringify(obj));
-    } catch (_) {}
-  }
-
-  function loadUnavailableUris() {
-    try {
-      const raw = localStorage.getItem(WAVE_UNAVAILABLE_STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object") return;
-      const now = Date.now();
-      let changed = false;
-      unavailableUriMap.clear();
-      for (const [uri, ts] of Object.entries(parsed)) {
-        const numTs = Number(ts);
-        if (
-          typeof uri === "string" &&
-          uri.startsWith("spotify:track:") &&
-          Number.isFinite(numTs) &&
-          now - numTs <= WAVE_UNAVAILABLE_TTL_MS
-        ) {
-          unavailableUriMap.set(uri, numTs);
-        } else {
-          changed = true;
-        }
-      }
-      if (unavailableUriMap.size > WAVE_UNAVAILABLE_MAX) {
-        const sorted = Array.from(unavailableUriMap.entries())
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, WAVE_UNAVAILABLE_MAX);
-        unavailableUriMap.clear();
-        for (const [u, t] of sorted) unavailableUriMap.set(u, t);
-        changed = true;
-      }
-      if (changed) {
-        saveUnavailableUris();
-      }
-    } catch (_) {}
-  }
-
-  function isUriMarkedUnavailable(uri) {
-    if (!uri) return false;
-    const ts = unavailableUriMap.get(uri);
-    if (!ts) return false;
-    if (Date.now() - ts > WAVE_UNAVAILABLE_TTL_MS) {
-      unavailableUriMap.delete(uri);
-      return false;
-    }
-    return true;
-  }
-
-  function markUriUnavailable(uri) {
-    if (typeof uri !== "string" || !uri.startsWith("spotify:track:")) return;
-    unavailableUriMap.set(uri, Date.now());
-    if (unavailableUriMap.size > WAVE_UNAVAILABLE_MAX) {
-      const sorted = Array.from(unavailableUriMap.entries())
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, WAVE_UNAVAILABLE_MAX);
-      unavailableUriMap.clear();
-      for (const [u, t] of sorted) unavailableUriMap.set(u, t);
-    }
-    saveUnavailableUris();
-    candidatePool = candidatePool.filter((t) => t.uri !== uri);
-    queuedWaveUris = queuedWaveUris.filter((u) => u !== uri);
-  }
 
   window.__spotcensorWaveActive = () => waveSessionActive;
   window.__spotcensorWaveGetTrackMeta = (uri) => {
@@ -195,25 +116,6 @@
       if (origUri && trackMetaByUri.has(origUri) && !trackMetaByUri.has(replacementUri)) {
         trackMetaByUri.set(replacementUri, { ...trackMetaByUri.get(origUri) });
       }
-    }
-    if (origUri && origUri !== replacementUri && origUri.startsWith("spotify:track:")) {
-      markUriUnavailable(origUri);
-    }
-  };
-  window.__spotcensorWaveMarkUnavailable = (uri) => {
-    if (typeof uri !== "string" || !uri.startsWith("spotify:track:")) return;
-    markUriUnavailable(uri);
-    logWave("Marked unavailable track: " + uri);
-    if (waveSessionActive) {
-      setTimeout(() => {
-        if (
-          waveSessionActive &&
-          !Spicetify?.Player?.isPlaying?.() &&
-          getRealUpcomingQueueCount() === 0
-        ) {
-          void continueWaveFromStall();
-        }
-      }, 400);
     }
   };
 
@@ -363,7 +265,6 @@
     const track = item.track || item;
     const rawUri = track.uri || "";
     if (!rawUri.startsWith("spotify:track:")) return null;
-    if (isUriMarkedUnavailable(rawUri)) return null;
     if (
       track.isPlayable === false ||
       track.is_playable === false ||
@@ -845,24 +746,18 @@
     let eligible = pool.filter(
       (t) =>
         !dislikedUris.has(t.uri) &&
-        !isUriMarkedUnavailable(t.uri) &&
         !recentUris.has(t.uri) &&
         !sessionUris.has(t.uri)
     );
 
     if (eligible.length < count) {
       eligible = pool.filter(
-        (t) =>
-          !dislikedUris.has(t.uri) &&
-          !isUriMarkedUnavailable(t.uri) &&
-          !sessionUris.has(t.uri)
+        (t) => !dislikedUris.has(t.uri) && !sessionUris.has(t.uri)
       );
     }
 
     if (eligible.length === 0) {
-      eligible = pool.filter(
-        (t) => !dislikedUris.has(t.uri) && !isUriMarkedUnavailable(t.uri)
-      );
+      eligible = pool.filter((t) => !dislikedUris.has(t.uri));
     }
 
     const channelBonuses = {};
@@ -1054,8 +949,7 @@
     renderHeroState();
 
     try {
-      loadUnavailableUris();
-    await loadWaveState();
+      await loadWaveState();
       const pool = await buildCandidatePool(Boolean(forceRefresh));
       const batch = rankAndPickBatch(pool, BATCH_SIZE);
       if (batch.length === 0) {
@@ -2313,7 +2207,9 @@
       await new Promise((r) => setTimeout(r, 250));
     }
 
-    loadUnavailableUris();
+    try {
+      localStorage.removeItem("spotcensor_wave_unavailable_v1");
+    } catch (_) {}
     await loadWaveState();
     syncWaveSidebarMount();
     startObserver();

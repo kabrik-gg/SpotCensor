@@ -154,6 +154,45 @@ struct PrepareResponse {
     error: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SoundCloudPrepareQuery {
+    #[serde(default)]
+    uri: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artists: Vec<String>,
+    #[serde(default)]
+    album: Option<String>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    save_to_custom: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SoundCloudPrepareResponse {
+    matched: bool,
+    ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ym_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sc_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sc_artist: Option<String>,
+    saved_to_custom: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
 const PREFETCH_WORKERS: usize = 1;
 const PREFETCH_MAX_QUEUE: usize = 24;
 const PREFETCH_FAIL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
@@ -909,6 +948,195 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
             }
 
             send_json(request, 200, &serde_json::json!({ "queued": queued }), allowed_origin);
+        }
+
+        (&Method::Post, "/api/soundcloud/prepare") => {
+            let q: SoundCloudPrepareQuery = match read_json_body(&mut request) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                    return;
+                }
+            };
+
+            let _fg = state.downloader.begin_foreground();
+            let matched = match state.soundcloud.search_best_track(
+                &q.title,
+                &q.artists,
+                q.duration_ms,
+                &state.logger,
+            ) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    send_json(
+                        request,
+                        200,
+                        &SoundCloudPrepareResponse {
+                            matched: false,
+                            ready: false,
+                            ym_id: None,
+                            local_title: None,
+                            local_artist: None,
+                            local_album: None,
+                            sc_title: None,
+                            sc_artist: None,
+                            saved_to_custom: false,
+                            error: Some("not found on SoundCloud".to_string()),
+                        },
+                        allowed_origin,
+                    );
+                    return;
+                }
+                Err(err) => {
+                    state.logger.warn(&format!(
+                        "SoundCloud search failed for {}: {err}",
+                        q.title
+                    ));
+                    send_json(
+                        request,
+                        200,
+                        &SoundCloudPrepareResponse {
+                            matched: false,
+                            ready: false,
+                            ym_id: None,
+                            local_title: None,
+                            local_artist: None,
+                            local_album: None,
+                            sc_title: None,
+                            sc_artist: None,
+                            saved_to_custom: false,
+                            error: Some(err.to_string()),
+                        },
+                        allowed_origin,
+                    );
+                    return;
+                }
+            };
+
+            let (bytes, fmt) = match state.soundcloud.download_track_audio(&matched, &state.logger) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    state.logger.warn(&format!(
+                        "SoundCloud download failed for sc:{}: {err}",
+                        matched.sc_id
+                    ));
+                    send_json(
+                        request,
+                        200,
+                        &SoundCloudPrepareResponse {
+                            matched: true,
+                            ready: false,
+                            ym_id: Some(format!("sc_{}", matched.sc_id)),
+                            local_title: None,
+                            local_artist: None,
+                            local_album: None,
+                            sc_title: Some(matched.title),
+                            sc_artist: Some(matched.artist),
+                            saved_to_custom: false,
+                            error: Some(err.to_string()),
+                        },
+                        allowed_origin,
+                    );
+                    return;
+                }
+            };
+
+            let tag_suffix = state.is_tag_suffix();
+            let tag_req = TagRequest {
+                spotify_title: &q.title,
+                spotify_artists: &q.artists,
+                spotify_album: q.album.as_deref(),
+                tag_suffix,
+            };
+
+            let want_custom = q.save_to_custom.unwrap_or(true) && q.uri.starts_with("spotify:track:");
+            let mut saved_to_custom = false;
+            let prep_res = if want_custom {
+                match state.save_custom_audio(&q.uri, &bytes, fmt.extension()) {
+                    Ok(custom_path) => {
+                        saved_to_custom = true;
+                        let custom_key = custom_track_key(&q.uri);
+                        state.downloader.prepare_from_local_file(
+                            &custom_key,
+                            &custom_path,
+                            &tag_req,
+                            &state.logger,
+                        )
+                    }
+                    Err(err) => {
+                        state.logger.warn(&format!(
+                            "Failed saving SoundCloud audio to Custom: {err}"
+                        ));
+                        state.downloader.prepare_from_bytes(
+                            &format!("sc_{}", matched.sc_id),
+                            None,
+                            &bytes,
+                            fmt,
+                            &tag_req,
+                            &state.logger,
+                        )
+                    }
+                }
+            } else {
+                state.downloader.prepare_from_bytes(
+                    &format!("sc_{}", matched.sc_id),
+                    None,
+                    &bytes,
+                    fmt,
+                    &tag_req,
+                    &state.logger,
+                )
+            };
+
+            match prep_res {
+                Ok(prep) => {
+                    if !prep.already_cached {
+                        state
+                            .downloader
+                            .enforce_cache_limit(state.max_cache_mb(), &state.logger);
+                    }
+                    send_json(
+                        request,
+                        200,
+                        &SoundCloudPrepareResponse {
+                            matched: true,
+                            ready: true,
+                            ym_id: Some(prep.ym_id),
+                            local_title: Some(prep.local_title),
+                            local_artist: Some(prep.local_artist),
+                            local_album: Some(prep.local_album),
+                            sc_title: Some(matched.title),
+                            sc_artist: Some(matched.artist),
+                            saved_to_custom,
+                            error: None,
+                        },
+                        allowed_origin,
+                    );
+                }
+                Err(err) => {
+                    state.logger.error(&format!(
+                        "SoundCloud prepare failed for sc:{}: {err}",
+                        matched.sc_id
+                    ));
+                    send_json(
+                        request,
+                        200,
+                        &SoundCloudPrepareResponse {
+                            matched: true,
+                            ready: false,
+                            ym_id: Some(format!("sc_{}", matched.sc_id)),
+                            local_title: None,
+                            local_artist: None,
+                            local_album: None,
+                            sc_title: Some(matched.title),
+                            sc_artist: Some(matched.artist),
+                            saved_to_custom,
+                            error: Some(err.to_string()),
+                        },
+                        allowed_origin,
+                    );
+                }
+            }
         }
 
         (&Method::Post, "/api/ignore") => {

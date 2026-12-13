@@ -7,6 +7,7 @@ mod error;
 mod lyrics;
 mod normalize;
 mod server;
+mod soundcloud;
 mod state;
 mod tray;
 mod wave;

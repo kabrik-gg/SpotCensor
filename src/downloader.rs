@@ -14,20 +14,20 @@ use crate::error::SpotCensorError;
 use crate::normalize::TrackEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AudioFormat {
+pub(crate) enum AudioFormat {
     Mp3,
     M4a,
 }
 
 impl AudioFormat {
-    fn extension(self) -> &'static str {
+    pub(crate) fn extension(self) -> &'static str {
         match self {
             Self::Mp3 => "mp3",
             Self::M4a => "m4a",
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Mp3 => "mp3",
             Self::M4a => "m4a",
@@ -771,13 +771,91 @@ impl Downloader {
 
         let bytes = fs::read(source_path)?;
         let fmt = detect_audio_format(&bytes)?;
-        validate_decoded_payload(fmt, &bytes)?;
-        let file_name = format!("sc_{}.{}", sanitize_id(&ym_id), fmt.extension());
+        let prep = self.stage_validated_audio(
+            &ym_id,
+            Some(ver),
+            &bytes,
+            fmt,
+            local_title,
+            local_artist,
+            local_album,
+            false,
+            logger,
+        )?;
+        logger.info(&format!("Prepared custom local audio for {ym_id}"));
+        Ok(prep)
+    }
+
+    /// Validates, tags, and stages in-memory downloaded audio bytes (e.g. SoundCloud fallback).
+    pub(crate) fn prepare_from_bytes(
+        &self,
+        cache_id: &str,
+        version: Option<&str>,
+        bytes: &[u8],
+        fmt: AudioFormat,
+        req: &TagRequest<'_>,
+        logger: &Logger,
+    ) -> Result<PreparedTrack, SpotCensorError> {
+        let ym_id = sanitize_id(cache_id);
+        let track_lock = self.lock_for_track(&ym_id);
+        let _guard = match track_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let (local_title, local_artist, local_album) =
+            Self::planned_tags_parts(&ym_id, &[], None, req);
+
+        if let Some(cached) = self.is_cached_by_id(
+            &ym_id,
+            version,
+            &local_title,
+            &local_artist,
+            &local_album,
+        ) {
+            return Ok(cached);
+        }
+
+        self.stage_validated_audio(
+            &ym_id,
+            version.map(str::to_string),
+            bytes,
+            fmt,
+            local_title,
+            local_artist,
+            local_album,
+            true,
+            logger,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_validated_audio(
+        &self,
+        ym_id: &str,
+        url_version: Option<String>,
+        bytes: &[u8],
+        fmt: AudioFormat,
+        local_title: String,
+        local_artist: String,
+        local_album: String,
+        strip_pictures: bool,
+        logger: &Logger,
+    ) -> Result<PreparedTrack, SpotCensorError> {
+        validate_decoded_payload(fmt, bytes)?;
+        let file_name = format!("sc_{}.{}", sanitize_id(ym_id), fmt.extension());
         let final_path = self.paths.tracks_dir.join(&file_name);
         let tmp_path = self.paths.staging_dir.join(format!("{file_name}.tmp"));
-        fs::write(&tmp_path, &bytes)?;
+        fs::write(&tmp_path, bytes)?;
 
-        if let Err(err) = write_audio_tags(&tmp_path, fmt, &local_title, &local_artist, &local_album, false) {
+        if let Err(err) = write_audio_tags(
+            &tmp_path,
+            fmt,
+            &local_title,
+            &local_artist,
+            &local_album,
+            strip_pictures,
+        ) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -786,9 +864,9 @@ impl Downloader {
 
         if let Ok(mut guard) = self.manifest.lock() {
             guard.insert(
-                ym_id.clone(),
+                ym_id.to_string(),
                 ManifestEntry {
-                    url_version: Some(ver),
+                    url_version,
                     local_title: local_title.clone(),
                     local_artist: local_artist.clone(),
                     local_album: local_album.clone(),
@@ -801,9 +879,8 @@ impl Downloader {
             }
         }
 
-        logger.info(&format!("Prepared custom local MP3 for {ym_id}"));
         Ok(PreparedTrack {
-            ym_id,
+            ym_id: ym_id.to_string(),
             local_title,
             local_artist,
             local_album,
@@ -1205,7 +1282,7 @@ fn mp4_has_aac_codec(bytes: &[u8]) -> bool {
     bytes.windows(4).any(|w| w == b"mp4a")
 }
 
-fn validate_decoded_payload(fmt: AudioFormat, bytes: &[u8]) -> Result<(), SpotCensorError> {
+pub(crate) fn validate_decoded_payload(fmt: AudioFormat, bytes: &[u8]) -> Result<(), SpotCensorError> {
     if fmt == AudioFormat::M4a && !mp4_has_aac_codec(bytes) {
         return Err(SpotCensorError::InvalidAudio(
             "M4A container does not contain AAC (mp4a) audio".to_string(),
@@ -1214,7 +1291,7 @@ fn validate_decoded_payload(fmt: AudioFormat, bytes: &[u8]) -> Result<(), SpotCe
     Ok(())
 }
 
-fn detect_audio_format(header: &[u8]) -> Result<AudioFormat, SpotCensorError> {
+pub(crate) fn detect_audio_format(header: &[u8]) -> Result<AudioFormat, SpotCensorError> {
     let valid_id3 = header.starts_with(b"ID3");
     let valid_mpeg_sync = header.len() >= 2 && header[0] == 0xFF && (header[1] & 0xE0) == 0xE0;
     if valid_id3 || valid_mpeg_sync {

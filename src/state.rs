@@ -12,6 +12,7 @@ use crate::downloader::{is_safe_file_name, Downloader};
 use crate::error::SpotCensorError;
 use crate::lyrics::LyricsProvider;
 use crate::normalize::TrackIndex;
+use crate::soundcloud::SoundCloudClient;
 use crate::wave::WaveState;
 
 /// Shared application state accessed by the HTTP server, sync worker, and Win32 tray UI.
@@ -25,6 +26,7 @@ pub struct AppState {
     pub sync_status: Arc<RwLock<SyncStatus>>,
     pub downloader: Downloader,
     pub lyrics: LyricsProvider,
+    pub soundcloud: SoundCloudClient,
     pub logger: Logger,
     pub sync_cache: Mutex<SyncCache>,
     sync_in_flight: AtomicBool,
@@ -44,6 +46,7 @@ impl AppState {
         let logger = Logger::new(paths.log_path.clone());
         let downloader = Downloader::new(paths.clone())?;
         let lyrics = LyricsProvider::new(paths.clone())?;
+        let soundcloud = SoundCloudClient::new()?;
 
         Ok(Arc::new(Self {
             paths,
@@ -55,6 +58,7 @@ impl AppState {
             sync_status: Arc::new(RwLock::new(SyncStatus::default())),
             downloader,
             lyrics,
+            soundcloud,
             logger,
             sync_cache: Mutex::new(SyncCache::default()),
             sync_in_flight: AtomicBool::new(false),
@@ -162,13 +166,55 @@ impl AppState {
         }
         if let Some(id) = uri.strip_prefix("spotify:track:") {
             if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) {
-                let candidate = self.paths.custom_dir.join(format!("{id}.mp3"));
-                if fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() > 0) {
-                    return Some(candidate);
+                for ext in ["mp3", "m4a"] {
+                    let candidate = self.paths.custom_dir.join(format!("{id}.{ext}"));
+                    if fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                        return Some(candidate);
+                    }
                 }
             }
         }
         None
+    }
+
+    pub fn save_custom_audio(
+        &self,
+        uri: &str,
+        bytes: &[u8],
+        ext: &str,
+    ) -> Result<PathBuf, SpotCensorError> {
+        let Some(id) = uri.strip_prefix("spotify:track:") else {
+            return Err(SpotCensorError::InvalidAudio(
+                "invalid spotify track URI".to_string(),
+            ));
+        };
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(SpotCensorError::InvalidAudio(
+                "invalid spotify track ID".to_string(),
+            ));
+        }
+        if ext != "mp3" && ext != "m4a" {
+            return Err(SpotCensorError::InvalidAudio(
+                "unsupported custom audio extension".to_string(),
+            ));
+        }
+        let file_name = format!("{id}.{ext}");
+        let dst = self.paths.custom_dir.join(&file_name);
+        let tmp = self
+            .paths
+            .staging_dir
+            .join(format!("custom_{id}_{ext}.tmp"));
+        fs::write(&tmp, bytes)?;
+        if let Err(err) = fs::rename(&tmp, &dst) {
+            if dst.exists() {
+                let _ = fs::remove_file(&dst);
+                fs::rename(&tmp, &dst)?;
+            } else {
+                let _ = fs::remove_file(&tmp);
+                return Err(SpotCensorError::Io(err));
+            }
+        }
+        Ok(dst)
     }
 
     pub fn set_custom_file(&self, uri: &str, file_name: Option<String>) -> Result<(), String> {
