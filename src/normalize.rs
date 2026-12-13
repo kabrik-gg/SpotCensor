@@ -35,7 +35,6 @@ pub struct TrackEntry {
     pub title: String,
     pub artists: Vec<String>,
     pub album: Option<String>,
-    pub cover_url: Option<String>,
     #[serde(default)]
     pub lyrics_url: Option<String>,
     pub duration_ms: Option<u64>,
@@ -428,7 +427,6 @@ mod tests {
             title: title.to_string(),
             artists: artists.iter().map(|s| (*s).to_string()).collect(),
             album: album.map(str::to_string),
-            cover_url: None,
             lyrics_url: None,
             duration_ms,
         }

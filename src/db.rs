@@ -38,7 +38,6 @@ pub struct CachedTrackMeta {
     pub title: String,
     pub artists: Vec<String>,
     pub album: Option<String>,
-    pub cover_url: Option<String>,
     pub duration_ms: Option<u64>,
 }
 
@@ -94,8 +93,6 @@ struct RawFckCensor {
 struct RawTrackMeta {
     title: Option<String>,
     version: Option<String>,
-    #[serde(rename = "coverUri")]
-    cover_uri: Option<String>,
     #[serde(rename = "durationMs")]
     duration_ms: Option<u64>,
     #[serde(rename = "__fckCensor")]
@@ -112,8 +109,6 @@ struct RawArtist {
 #[derive(Debug, Deserialize)]
 struct RawAlbumMeta {
     title: Option<String>,
-    #[serde(rename = "coverUri")]
-    cover_uri: Option<String>,
     #[serde(default)]
     volumes: Vec<Vec<Value>>,
 }
@@ -139,8 +134,6 @@ struct YmTrackResult {
     id: Value,
     title: Option<String>,
     version: Option<String>,
-    #[serde(rename = "coverUri")]
-    cover_uri: Option<String>,
     #[serde(rename = "durationMs")]
     duration_ms: Option<u64>,
     #[serde(default)]
@@ -152,22 +145,6 @@ struct YmTrackResult {
 #[derive(Debug, Deserialize)]
 struct YmAlbumResult {
     title: Option<String>,
-    #[serde(rename = "coverUri")]
-    cover_uri: Option<String>,
-}
-
-/// Normalizes a `coverUri` string (`host/path/%%`) into a full `https://` image URL.
-pub fn normalize_cover_url(uri: &str) -> Option<String> {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let with_scheme = if trimmed.contains("://") {
-        trimmed.to_string()
-    } else {
-        format!("https://{trimmed}")
-    };
-    Some(with_scheme.replacen("%%", "400x400", 1))
 }
 
 fn ensure_https(url: &str) -> String {
@@ -462,11 +439,6 @@ pub fn parse_list_v2(json_str: &str) -> Result<ParsedListV2, SpotCensorError> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let cover_url = meta
-            .cover_uri
-            .as_deref()
-            .and_then(normalize_cover_url)
-            .or_else(|| album_info.and_then(|a| a.cover_uri.as_deref()).and_then(normalize_cover_url));
         let duration_ms = meta
             .duration_ms
             .or_else(|| storage_durations.get(&tid).copied());
@@ -477,7 +449,6 @@ pub fn parse_list_v2(json_str: &str) -> Result<ParsedListV2, SpotCensorError> {
                 title: full_title,
                 artists,
                 album: album_title,
-                cover_url,
                 duration_ms,
             },
         );
@@ -730,7 +701,6 @@ fn build_entries(
             title: m.title.clone(),
             artists: m.artists.clone(),
             album: m.album.clone(),
-            cover_url: m.cover_url.clone(),
             lyrics_url: lyrics_urls.get(&item.ym_id).cloned(),
             duration_ms: item.duration_ms.or(m.duration_ms),
         });
@@ -1161,24 +1131,12 @@ fn sync_database_inner(
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
-                        let cover_url = t
-                            .cover_uri
-                            .as_deref()
-                            .and_then(normalize_cover_url)
-                            .or_else(|| {
-                                first_album
-                                    .as_ref()
-                                    .and_then(|a| a.cover_uri.as_deref())
-                                    .and_then(normalize_cover_url)
-                            });
-
                         cache.insert(
                             tid,
                             CachedTrackMeta {
                                 title,
                                 artists,
                                 album,
-                                cover_url,
                                 duration_ms: t.duration_ms,
                             },
                         );
@@ -1294,10 +1252,6 @@ mod tests {
             .expect("synthetic track meta");
         assert_eq!(synth.title, "Уле=Еле");
         assert_eq!(synth.album.as_deref(), Some("Test Album"));
-        assert_eq!(
-            synth.cover_url.as_deref(),
-            Some("https://avatars.yandex.net/get-music-content/1/2/400x400")
-        );
         assert_eq!(
             parsed.lyrics_urls.get("25168291").map(String::as_str),
             Some("https://raw.githubusercontent.com/fcensor-data/FkCensorData/refs/heads/main/lyrics/25168291.lrc")

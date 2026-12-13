@@ -467,11 +467,17 @@
         if (curRawUri) {
             lastSeenUri = curRawUri;
         }
+        scheduleCoverArtSync();
         void syncLocalLikeButton();
 
         const meta = extractTrackMeta(currentItem);
         if (!meta) {
             return;
+        }
+
+        const origCoverUrl = extractCoverUrl(currentItem);
+        if (origCoverUrl) {
+            rememberOriginalCoverUrl("", meta.title, meta.artists.join(", "), origCoverUrl);
         }
 
         const now = Date.now();
@@ -600,6 +606,7 @@
 
             extLog("info", `Local track found: ${localTrack.uri}`);
             rememberOriginalTrackId(localTrack.uri, meta.uri, meta.title, meta.artists.join(", "));
+            rememberOriginalCoverUrl(localTrack.uri, meta.title, meta.artists.join(", "), origCoverUrl);
             const swapped = await swapToLocalTrack(localTrack.uri);
             lastSwappedOrigUri = meta.uri;
             lastSwappedLocalUri = localTrack.uri;
@@ -679,6 +686,212 @@
     }
 
     window.__spotcensorGetOriginalTrackId = getOriginalTrackId;
+
+    const COVER_MAP_KEY = "spotcensor:coverMap";
+    const COVER_OVERLAY_CLASS = "spotcensor-cover-override";
+    let coverSyncDebounce = 0;
+
+    const localToOriginalCoverUrl = (() => {
+        try {
+            const raw = localStorage.getItem(COVER_MAP_KEY);
+            const parsed = raw ? JSON.parse(raw) : null;
+            if (Array.isArray(parsed)) {
+                return new Map(parsed);
+            }
+        } catch (_) {}
+        return new Map();
+    })();
+
+    function saveCoverMap() {
+        try {
+            localStorage.setItem(COVER_MAP_KEY, JSON.stringify(Array.from(localToOriginalCoverUrl.entries())));
+        } catch (_) {}
+    }
+
+    function setCoverMapKey(key, val) {
+        if (!key || !val) return;
+        if (localToOriginalCoverUrl.has(key)) {
+            localToOriginalCoverUrl.delete(key);
+        }
+        while (localToOriginalCoverUrl.size >= 500) {
+            const oldest = localToOriginalCoverUrl.keys().next().value;
+            localToOriginalCoverUrl.delete(oldest);
+        }
+        localToOriginalCoverUrl.set(key, val);
+    }
+
+    function toHttpsCoverUrl(raw) {
+        if (!raw || typeof raw !== "string") return "";
+        const trimmed = raw.trim();
+        if (!trimmed) return "";
+        if (trimmed.startsWith("spotify:image:")) {
+            return `https://i.scdn.co/image/${trimmed.slice("spotify:image:".length)}`;
+        }
+        if (/^https?:\/\//i.test(trimmed)) {
+            return trimmed;
+        }
+        return "";
+    }
+
+    function extractCoverUrl(item) {
+        if (!item) return "";
+        const track = item.contextTrack || item;
+        const md = track.metadata || {};
+        const raw =
+            md.image_xlarge_url ||
+            md.image_large_url ||
+            md.image_url ||
+            (track.album && Array.isArray(track.album.images) && track.album.images[0] && track.album.images[0].url) ||
+            (Array.isArray(track.images) && track.images[0] && track.images[0].url) ||
+            "";
+        return toHttpsCoverUrl(raw);
+    }
+
+    function buildCoverMetaKey(title, artist) {
+        const primaryArtist = String(artist || "").split(",")[0] || "";
+        return `t:${normalizeText(stripSuffix(title))}|${normalizeText(primaryArtist)}`;
+    }
+
+    function rememberOriginalCoverUrl(localUri, title, artist, coverUrl) {
+        if (!coverUrl) return;
+        if (localUri) {
+            setCoverMapKey(localUri, coverUrl);
+        }
+        const metaKey = buildCoverMetaKey(title, artist);
+        if (metaKey !== "t:|") {
+            setCoverMapKey(metaKey, coverUrl);
+        }
+        saveCoverMap();
+    }
+
+    function getOriginalCoverUrl(localUri, title, artist) {
+        if (localUri && localToOriginalCoverUrl.has(localUri)) {
+            return localToOriginalCoverUrl.get(localUri) || "";
+        }
+        const metaKey = buildCoverMetaKey(title, artist);
+        return localToOriginalCoverUrl.get(metaKey) || "";
+    }
+
+    window.__spotcensorGetOriginalCoverUrl = getOriginalCoverUrl;
+
+    function clearCoverOverrides() {
+        document.querySelectorAll(`.${COVER_OVERLAY_CLASS}`).forEach((el) => el.remove());
+    }
+
+    function applyCoverOverlay(container, coverUrl) {
+        if (!container || !coverUrl) return;
+        if (getComputedStyle(container).position === "static") {
+            container.style.position = "relative";
+        }
+        let img = null;
+        for (const child of container.children) {
+            if (child.classList && child.classList.contains(COVER_OVERLAY_CLASS)) {
+                img = child;
+                break;
+            }
+        }
+        if (!img) {
+            img = document.createElement("img");
+            img.className = COVER_OVERLAY_CLASS;
+            img.alt = "";
+            img.style.cssText =
+                "position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:inherit;z-index:3;pointer-events:none;";
+            container.appendChild(img);
+        }
+        if (img.src !== coverUrl) {
+            img.src = coverUrl;
+        }
+    }
+
+    function findCoverContainerIn(root, requireLarge) {
+        if (!root) return null;
+        const nodes = root.querySelectorAll('[data-testid="cover-art-image"], .cover-art-icon');
+        for (const node of nodes) {
+            if (node.closest('[data-testid="tracklist-row"]')) {
+                continue;
+            }
+            const container = node.parentElement;
+            if (!container) continue;
+            if (requireLarge) {
+                const rect = container.getBoundingClientRect();
+                if (rect.width < 100) continue;
+            }
+            return container;
+        }
+        return null;
+    }
+
+    function syncOriginalCoverArt() {
+        const item = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
+        const uri = (item && (item.uri || (item.contextTrack && item.contextTrack.uri))) || "";
+        if (!uri.startsWith("spotify:local:")) {
+            clearCoverOverrides();
+            return;
+        }
+
+        const track = item.contextTrack || item;
+        const md = track.metadata || {};
+        const title = stripSuffix(track.name || md.title || "");
+        const artist =
+            (Array.isArray(track.artists) && track.artists.map((a) => a && a.name).filter(Boolean).join(", ")) ||
+            md.artist_name ||
+            "";
+        const coverUrl = getOriginalCoverUrl(uri, title, artist);
+        if (!coverUrl) {
+            clearCoverOverrides();
+            return;
+        }
+
+        const widget = document.querySelector('[data-testid="now-playing-widget"]');
+        applyCoverOverlay(findCoverContainerIn(widget, false), coverUrl);
+
+        const rightSidebar = document.querySelector(".Root__right-sidebar");
+        applyCoverOverlay(findCoverContainerIn(rightSidebar, true), coverUrl);
+
+        if (typeof navigator !== "undefined" && navigator.mediaSession && navigator.mediaSession.metadata) {
+            try {
+                navigator.mediaSession.metadata.artwork = [
+                    { src: coverUrl, sizes: "640x640", type: "image/jpeg" },
+                ];
+            } catch (_) {}
+        }
+    }
+
+    function scheduleCoverArtSync() {
+        syncOriginalCoverArt();
+        setTimeout(syncOriginalCoverArt, 120);
+        setTimeout(syncOriginalCoverArt, 500);
+    }
+
+    function startCoverObserver() {
+        const roots = [
+            document.querySelector(".Root__now-playing-bar"),
+            document.querySelector(".Root__right-sidebar"),
+        ].filter(Boolean);
+        const targets = roots.length > 0 ? roots : [document.body];
+        const observer = new MutationObserver((mutations) => {
+            const item = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
+            const uri = (item && (item.uri || (item.contextTrack && item.contextTrack.uri))) || "";
+            if (!uri.startsWith("spotify:local:")) return;
+            const onlySelf = mutations.every(
+                (m) =>
+                    m.removedNodes.length === 0 &&
+                    m.addedNodes.length > 0 &&
+                    Array.from(m.addedNodes).every(
+                        (n) => n.classList && n.classList.contains(COVER_OVERLAY_CLASS)
+                    )
+            );
+            if (onlySelf) return;
+            if (coverSyncDebounce) clearTimeout(coverSyncDebounce);
+            coverSyncDebounce = setTimeout(() => {
+                coverSyncDebounce = 0;
+                syncOriginalCoverArt();
+            }, 90);
+        });
+        for (const t of targets) {
+            observer.observe(t, { childList: true, subtree: true });
+        }
+    }
 
     const lyricsCache = new Map();
 
@@ -1084,6 +1297,8 @@
         }, STATUS_POLL_MS);
 
         console.log("[SpotCensor] Extension initialized. Daemon online:", daemonOnline, "enabled:", enabled);
+        startCoverObserver();
+        scheduleCoverArtSync();
         void syncLocalLikeButton();
         if (daemonOnline && Spicetify.Player.data && Spicetify.Player.data.item && Spicetify.Player.isPlaying()) {
             void onSongChange();

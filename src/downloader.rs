@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use id3::frame::{Picture, PictureType};
 use id3::{Tag, TagLike, Version};
 use serde::{Deserialize, Serialize};
 
@@ -419,21 +418,12 @@ impl Downloader {
             fs::copy(&final_path, &tmp_path)?;
         }
 
-        let cover_bytes = if mp3_has_embedded_cover(&tmp_path) {
-            None
-        } else {
-            entry
-                .cover_url
-                .as_deref()
-                .and_then(|url| self.fetch_cover_best_effort(url))
-        };
-
         if let Err(err) = write_id3_v23(
             &tmp_path,
             &local_title,
             &local_artist,
             &local_album,
-            cover_bytes.as_ref(),
+            true,
         ) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
@@ -521,7 +511,7 @@ impl Downloader {
         validate_mp3_magic(&bytes)?;
         fs::write(&tmp_path, &bytes)?;
 
-        if let Err(err) = write_id3_v23(&tmp_path, &local_title, &local_artist, &local_album, None) {
+        if let Err(err) = write_id3_v23(&tmp_path, &local_title, &local_artist, &local_album, false) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -692,29 +682,6 @@ impl Downloader {
         }
         Ok(buf)
     }
-
-    fn fetch_cover_best_effort(&self, url: &str) -> Option<(Vec<u8>, String)> {
-        if !crate::db::is_safe_public_http_url(url) {
-            return None;
-        }
-        let resp = self.agent.get(url).call().ok()?;
-        let mime = resp
-            .header("Content-Type")
-            .unwrap_or("image/jpeg")
-            .split(';')
-            .next()
-            .unwrap_or("image/jpeg")
-            .trim()
-            .to_string();
-        let mut reader = resp.into_reader().take(4 * 1024 * 1024);
-        let mut data = Vec::new();
-        reader.read_to_end(&mut data).ok()?;
-        if data.is_empty() {
-            None
-        } else {
-            Some((data, mime))
-        }
-    }
 }
 
 fn parse_content_range_total(header: &str) -> Option<u64> {
@@ -745,10 +712,6 @@ pub fn is_safe_file_name(name: &str) -> bool {
     )
 }
 
-fn mp3_has_embedded_cover(path: &Path) -> bool {
-    Tag::read_from_path(path).is_ok_and(|t| t.pictures().next().is_some())
-}
-
 fn sanitize_id(id: &str) -> String {
     id.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -772,23 +735,14 @@ fn write_id3_v23(
     title: &str,
     artist: &str,
     album: &str,
-    cover: Option<&(Vec<u8>, String)>,
+    strip_pictures: bool,
 ) -> Result<(), SpotCensorError> {
     let mut tag = Tag::read_from_path(path).unwrap_or_else(|_| Tag::new());
     tag.set_title(title);
     tag.set_artist(artist);
     tag.set_album(album);
-
-    let has_picture = tag.pictures().next().is_some();
-    if !has_picture {
-        if let Some((data, mime)) = cover {
-            tag.add_frame(Picture {
-                mime_type: mime.clone(),
-                picture_type: PictureType::CoverFront,
-                description: String::new(),
-                data: data.clone(),
-            });
-        }
+    if strip_pictures {
+        tag.remove_all_pictures();
     }
 
     tag.write_to_path(path, Version::Id3v23)?;
@@ -825,12 +779,23 @@ mod tests {
         frame[3] = 0x00;
         fs::write(&mp3_path, &frame).expect("write dummy mp3");
 
+        let mut initial = Tag::new();
+        initial.add_frame(id3::frame::Picture {
+            mime_type: "image/jpeg".to_string(),
+            picture_type: id3::frame::PictureType::CoverFront,
+            description: String::new(),
+            data: vec![0xFF, 0xD8, 0xFF],
+        });
+        initial
+            .write_to_path(&mp3_path, Version::Id3v23)
+            .expect("seed initial picture");
+
         write_id3_v23(
             &mp3_path,
             "Безумие (*)",
             "ЛСП, Oxxxymiron",
             "Magic City",
-            None,
+            true,
         )
         .expect("write id3v2.3");
 
@@ -838,6 +803,7 @@ mod tests {
         assert_eq!(read_back.title(), Some("Безумие (*)"));
         assert_eq!(read_back.artist(), Some("ЛСП, Oxxxymiron"));
         assert_eq!(read_back.album(), Some("Magic City"));
+        assert!(read_back.pictures().next().is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
