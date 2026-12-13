@@ -45,7 +45,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
           Copy-Item target/release/SpotCensor.exe dist/SpotCensor.exe
-          Copy-Item target/release/SpotCensor.exe, extension/spotcensor.js, README.md, CHANGELOG.md stage/
+          Copy-Item target/release/SpotCensor.exe, extension/spotcensor.js, extension/spotcensor-wave.js, README.md, CHANGELOG.md stage/
           Compress-Archive -Path stage/* -DestinationPath dist/SpotCensor-windows-x64.zip -Force
           $sums = foreach ($f in @("SpotCensor.exe", "SpotCensor-windows-x64.zip")) {
             $h = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash

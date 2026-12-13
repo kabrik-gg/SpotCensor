@@ -62,6 +62,26 @@ struct LogBody {
     message: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct WaveSettingsBody {
+    #[serde(default)]
+    character: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    mood: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WaveFeedbackBody {
+    action: String,
+    #[serde(default)]
+    track_uri: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StatusResponse {
@@ -948,6 +968,52 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                 }
             }
             send_json(request, 200, &serde_json::json!({ "ok": true }), allowed_origin);
+        }
+
+        (&Method::Get, "/api/wave/state") => {
+            let wave = state.wave_snapshot();
+            send_json(request, 200, &wave, allowed_origin);
+        }
+
+        (&Method::Post, "/api/wave/settings") => {
+            let body: WaveSettingsBody = match read_json_body(&mut request) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                    return;
+                }
+            };
+            match state.update_wave_settings(
+                body.character.as_deref(),
+                body.language.as_deref(),
+                body.mood.as_deref(),
+            ) {
+                Ok(wave) => send_json(request, 200, &wave, allowed_origin),
+                Err(e) => send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin),
+            }
+        }
+
+        (&Method::Post, "/api/wave/feedback") => {
+            let body: WaveFeedbackBody = match read_json_body(&mut request) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                    return;
+                }
+            };
+            match state.record_wave_feedback(
+                &body.action,
+                body.track_uri.as_deref(),
+                body.artist.as_deref(),
+            ) {
+                Ok(wave) => send_json(request, 200, &wave, allowed_origin),
+                Err(e) => send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin),
+            }
+        }
+
+        (&Method::Post, "/api/wave/reset") => {
+            let wave = state.reset_wave_history();
+            send_json(request, 200, &wave, allowed_origin);
         }
 
         _ => {

@@ -9,6 +9,7 @@ mod normalize;
 mod server;
 mod state;
 mod tray;
+mod wave;
 
 use std::ptr::null;
 use std::sync::Arc;

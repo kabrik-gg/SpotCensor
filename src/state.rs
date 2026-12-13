@@ -12,12 +12,14 @@ use crate::downloader::{is_safe_file_name, Downloader};
 use crate::error::SpotCensorError;
 use crate::lyrics::LyricsProvider;
 use crate::normalize::TrackIndex;
+use crate::wave::WaveState;
 
 /// Shared application state accessed by the HTTP server, sync worker, and Win32 tray UI.
 pub struct AppState {
     pub paths: AppPaths,
     pub settings: RwLock<Settings>,
     pub overrides: RwLock<Overrides>,
+    pub wave: Mutex<WaveState>,
     pub stats: Mutex<Stats>,
     pub index: Arc<RwLock<TrackIndex>>,
     pub sync_status: Arc<RwLock<SyncStatus>>,
@@ -32,6 +34,7 @@ impl AppState {
     pub fn load(paths: AppPaths) -> Result<Arc<Self>, SpotCensorError> {
         let settings: Settings = load_json_or_default(&paths.settings_path);
         let overrides: Overrides = load_json_or_default(&paths.overrides_path);
+        let wave: WaveState = load_json_or_default(&paths.wave_path);
         let mut stats: Stats = load_json_or_default(&paths.stats_path);
         stats.roll_day();
 
@@ -43,6 +46,7 @@ impl AppState {
             paths,
             settings: RwLock::new(settings),
             overrides: RwLock::new(overrides),
+            wave: Mutex::new(wave),
             stats: Mutex::new(stats),
             index: Arc::new(RwLock::new(TrackIndex::default())),
             sync_status: Arc::new(RwLock::new(SyncStatus::default())),
@@ -224,6 +228,55 @@ impl AppState {
         self.logger.info(&format!(
             "Replaced: {artist} - {title} ({uri}) -> ym:{ym_id}"
         ));
+    }
+
+    pub fn wave_snapshot(&self) -> WaveState {
+        self.wave
+            .lock()
+            .map(|w| w.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn update_wave_settings(
+        &self,
+        character: Option<&str>,
+        language: Option<&str>,
+        mood: Option<&str>,
+    ) -> Result<WaveState, String> {
+        let mut wave = self
+            .wave
+            .lock()
+            .map_err(|_| "Wave lock poisoned".to_string())?;
+        wave.apply_settings(character, language, mood)?;
+        let snapshot = wave.clone();
+        let _ = save_json_atomic(&self.paths.wave_path, &snapshot);
+        Ok(snapshot)
+    }
+
+    pub fn record_wave_feedback(
+        &self,
+        action: &str,
+        track_uri: Option<&str>,
+        artist: Option<&str>,
+    ) -> Result<WaveState, String> {
+        let mut wave = self
+            .wave
+            .lock()
+            .map_err(|_| "Wave lock poisoned".to_string())?;
+        wave.record_feedback(action, track_uri, artist)?;
+        let snapshot = wave.clone();
+        let _ = save_json_atomic(&self.paths.wave_path, &snapshot);
+        Ok(snapshot)
+    }
+
+    pub fn reset_wave_history(&self) -> WaveState {
+        if let Ok(mut wave) = self.wave.lock() {
+            wave.reset_history();
+            let snapshot = wave.clone();
+            let _ = save_json_atomic(&self.paths.wave_path, &snapshot);
+            return snapshot;
+        }
+        WaveState::default()
     }
 
     /// Triggers an asynchronous database sync (respecting HTTP ETag cache) if not already running.

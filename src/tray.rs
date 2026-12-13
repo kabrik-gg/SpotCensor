@@ -330,11 +330,13 @@ fn run_spicetify_repair(state: &AppState) -> bool {
 
     if let Some(exe_path) = current_exe_path() {
         if let Some(app_dir) = PathBuf::from(exe_path).parent() {
-            let ext_src = app_dir.join("extension").join("spotcensor.js");
-            if ext_src.exists() {
-                let ext_dir = app_data.join("spicetify").join("Extensions");
-                let _ = fs::create_dir_all(&ext_dir);
-                let _ = fs::copy(&ext_src, ext_dir.join("spotcensor.js"));
+            let ext_dir = app_data.join("spicetify").join("Extensions");
+            let _ = fs::create_dir_all(&ext_dir);
+            for ext_name in ["spotcensor.js", "spotcensor-wave.js"] {
+                let ext_src = app_dir.join("extension").join(ext_name);
+                if ext_src.exists() {
+                    let _ = fs::copy(&ext_src, ext_dir.join(ext_name));
+                }
             }
         }
     }
@@ -348,10 +350,12 @@ fn run_spicetify_repair(state: &AppState) -> bool {
     }
 
     state.logger.info("Running spicetify -n apply...");
-    let _ = Command::new(&spicetify_exe)
-        .args(["config", "extensions", "spotcensor.js"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    for ext_name in ["spotcensor.js", "spotcensor-wave.js"] {
+        let _ = Command::new(&spicetify_exe)
+            .args(["config", "extensions", ext_name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
 
     match Command::new(&spicetify_exe)
         .args(["-n", "apply"])
