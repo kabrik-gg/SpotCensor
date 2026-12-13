@@ -635,10 +635,17 @@ pub fn parse_source_list(json_str: &str) -> Result<ParsedListV2, SpotCensorError
 }
 
 pub fn build_http_agent(read_timeout_secs: u64) -> Result<ureq::Agent, SpotCensorError> {
+    build_http_agent_with_timeouts(10, read_timeout_secs)
+}
+
+pub fn build_http_agent_with_timeouts(
+    connect_timeout_secs: u64,
+    read_timeout_secs: u64,
+) -> Result<ureq::Agent, SpotCensorError> {
     let tls = native_tls::TlsConnector::new()
         .map_err(|e| SpotCensorError::Http(format!("tls init failed: {e}")))?;
     Ok(ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
+        .timeout_connect(Duration::from_secs(connect_timeout_secs))
         .timeout_read(Duration::from_secs(read_timeout_secs))
         .timeout_write(Duration::from_secs(10))
         .user_agent("SpotCensor/1.0")

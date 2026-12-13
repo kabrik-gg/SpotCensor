@@ -11,6 +11,7 @@ path = "src/main.rs"
 anyhow = "1"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 id3 = "1.16"
+mp4ameta = "0.11"
 native-tls = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

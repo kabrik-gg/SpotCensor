@@ -34,7 +34,10 @@ impl AppState {
     pub fn load(paths: AppPaths) -> Result<Arc<Self>, SpotCensorError> {
         let settings: Settings = load_json_or_default(&paths.settings_path);
         let overrides: Overrides = load_json_or_default(&paths.overrides_path);
-        let wave: WaveState = load_json_or_default(&paths.wave_path);
+        let mut wave: WaveState = load_json_or_default(&paths.wave_path);
+        if wave.apply_time_decay() {
+            let _ = save_json_atomic(&paths.wave_path, &wave);
+        }
         let mut stats: Stats = load_json_or_default(&paths.stats_path);
         stats.roll_day();
 
@@ -258,12 +261,13 @@ impl AppState {
         action: &str,
         track_uri: Option<&str>,
         artist: Option<&str>,
+        channel: Option<&str>,
     ) -> Result<WaveState, String> {
         let mut wave = self
             .wave
             .lock()
             .map_err(|_| "Wave lock poisoned".to_string())?;
-        wave.record_feedback(action, track_uri, artist)?;
+        wave.record_feedback(action, track_uri, artist, channel)?;
         let snapshot = wave.clone();
         let _ = save_json_atomic(&self.paths.wave_path, &snapshot);
         Ok(snapshot)
@@ -286,6 +290,7 @@ impl AppState {
 
     /// Triggers an immediate forced database sync bypassing ETag and speed-probe caches.
     pub fn trigger_force_sync(self: &Arc<Self>) -> bool {
+        self.downloader.clear_runtime_caches();
         self.trigger_sync_with_force(true)
     }
 

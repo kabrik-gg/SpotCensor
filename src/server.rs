@@ -1,8 +1,8 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -80,6 +80,8 @@ struct WaveFeedbackBody {
     track_uri: Option<String>,
     #[serde(default)]
     artist: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -152,8 +154,9 @@ struct PrepareResponse {
     error: Option<String>,
 }
 
-const PREFETCH_WORKERS: usize = 2;
+const PREFETCH_WORKERS: usize = 1;
 const PREFETCH_MAX_QUEUE: usize = 24;
+const PREFETCH_FAIL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 
 struct PrefetchJob {
     entry: TrackEntry,
@@ -167,6 +170,7 @@ struct PrefetchJob {
 struct PrefetchQueue {
     jobs: VecDeque<PrefetchJob>,
     queued_ids: HashSet<String>,
+    failed_until: HashMap<String, Instant>,
 }
 
 struct PrefetchPool {
@@ -194,6 +198,14 @@ impl PrefetchPool {
         let Ok(mut q) = self.inner.lock() else {
             return false;
         };
+        let now = Instant::now();
+        q.failed_until.retain(|_, &mut until| until > now);
+        if q.failed_until
+            .get(&job.entry.ym_id)
+            .is_some_and(|&until| until > now)
+        {
+            return false;
+        }
         if q.jobs.len() >= PREFETCH_MAX_QUEUE || !q.queued_ids.insert(job.entry.ym_id.clone()) {
             return false;
         }
@@ -234,8 +246,11 @@ impl PrefetchPool {
                 spotify_album: job.album.as_deref(),
                 tag_suffix: job.tag_suffix,
             };
-            match state.downloader.prepare(&job.entry, &req, &state.logger) {
+            match state.downloader.prepare_background(&job.entry, &req, &state.logger) {
                 Ok(prep) => {
+                    if let Ok(mut q) = self.inner.lock() {
+                        q.failed_until.remove(&job.entry.ym_id);
+                    }
                     if !prep.already_cached {
                         state
                             .downloader
@@ -248,6 +263,10 @@ impl PrefetchPool {
                     }
                 }
                 Err(err) => {
+                    if let Ok(mut q) = self.inner.lock() {
+                        q.failed_until
+                            .insert(job.entry.ym_id.clone(), Instant::now() + PREFETCH_FAIL_COOLDOWN);
+                    }
                     state
                         .logger
                         .warn(&format!("Prefetch failed for {}: {err}", job.entry.ym_id));
@@ -1005,6 +1024,7 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                 &body.action,
                 body.track_uri.as_deref(),
                 body.artist.as_deref(),
+                body.channel.as_deref(),
             ) {
                 Ok(wave) => send_json(request, 200, &wave, allowed_origin),
                 Err(e) => send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin),

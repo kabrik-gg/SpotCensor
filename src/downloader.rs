@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use id3::{Tag, TagLike, Version};
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,29 @@ use crate::config::{load_json_or_default, save_json_atomic, AppPaths, Logger};
 use crate::error::SpotCensorError;
 use crate::normalize::TrackEntry;
 
-/// Metadata about a prepared local MP3 file returned to the Spicetify extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioFormat {
+    Mp3,
+    M4a,
+}
+
+impl AudioFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::M4a => "m4a",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::M4a => "m4a",
+        }
+    }
+}
+
+/// Metadata about a prepared local audio file returned to the Spicetify extension.
 #[derive(Debug, Clone, Serialize)]
 pub struct PreparedTrack {
     pub ym_id: String,
@@ -52,27 +75,83 @@ impl Drop for ForegroundGuard<'_> {
     }
 }
 
-/// Manages concurrent-safe downloading, validation, and ID3v2.3 tagging of replacement MP3s.
+const HOST_PENALTY_TTL: Duration = Duration::from_secs(10 * 60);
+const INVALID_TRACK_TTL: Duration = Duration::from_secs(5 * 60);
+const HEDGE_DELAY: Duration = Duration::from_millis(1800);
+
+type MirrorPayload = (Vec<u8>, AudioFormat);
+type MirrorAttemptMsg = (usize, String, Result<MirrorPayload, SpotCensorError>);
+
+#[derive(Debug, Default, Clone)]
+struct HostPenalty {
+    consecutive_failures: u32,
+    penalized_until: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct DownloadCtx {
+    agent: ureq::Agent,
+    cancel: Option<Arc<AtomicBool>>,
+    yield_counter: Option<Arc<AtomicUsize>>,
+}
+
+impl DownloadCtx {
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    fn yield_to_foreground(&self) -> Result<(), SpotCensorError> {
+        let Some(counter) = self.yield_counter.as_ref() else {
+            return Ok(());
+        };
+        let mut waited_ms = 0u64;
+        while counter.load(Ordering::SeqCst) > 0 && waited_ms < 15_000 {
+            if self.is_cancelled() {
+                return Err(SpotCensorError::Http("download cancelled".to_string()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            waited_ms += 50;
+        }
+        Ok(())
+    }
+}
+
+/// Manages concurrent-safe downloading, validation, and audio tagging of replacement tracks.
 pub struct Downloader {
     paths: AppPaths,
     manifest: Mutex<HashMap<String, ManifestEntry>>,
     inflight_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    host_health: Mutex<HashMap<String, HostPenalty>>,
+    failed_invalid: Mutex<HashMap<String, Instant>>,
     agent: ureq::Agent,
-    active_foreground: AtomicUsize,
+    active_foreground: Arc<AtomicUsize>,
 }
 
 impl Downloader {
     pub fn new(paths: AppPaths) -> Result<Self, SpotCensorError> {
         let manifest = load_json_or_default(&paths.manifest_path);
-        let agent = crate::db::build_http_agent(45)?;
+        let agent = crate::db::build_http_agent_with_timeouts(4, 10)?;
 
         Ok(Self {
             paths,
             manifest: Mutex::new(manifest),
             inflight_locks: Mutex::new(HashMap::new()),
+            host_health: Mutex::new(HashMap::new()),
+            failed_invalid: Mutex::new(HashMap::new()),
             agent,
-            active_foreground: AtomicUsize::new(0),
+            active_foreground: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    pub fn clear_runtime_caches(&self) {
+        if let Ok(mut h) = self.host_health.lock() {
+            h.clear();
+        }
+        if let Ok(mut f) = self.failed_invalid.lock() {
+            f.clear();
+        }
     }
 
     pub fn begin_foreground(&self) -> ForegroundGuard<'_> {
@@ -328,12 +407,32 @@ impl Downloader {
         )
     }
 
-    /// Downloads (if needed) and tags `entry` into `Tracks/sc_<ym_id>.mp3`.
+    /// Downloads (if needed) and tags `entry` into `Tracks/sc_<ym_id>.(mp3|m4a)` with foreground priority.
     pub fn prepare(
         &self,
         entry: &TrackEntry,
         req: &TagRequest<'_>,
         logger: &Logger,
+    ) -> Result<PreparedTrack, SpotCensorError> {
+        self.prepare_with_priority(entry, req, logger, true)
+    }
+
+    /// Downloads (if needed) and tags `entry` in background, yielding bandwidth to foreground tracks.
+    pub fn prepare_background(
+        &self,
+        entry: &TrackEntry,
+        req: &TagRequest<'_>,
+        logger: &Logger,
+    ) -> Result<PreparedTrack, SpotCensorError> {
+        self.prepare_with_priority(entry, req, logger, false)
+    }
+
+    fn prepare_with_priority(
+        &self,
+        entry: &TrackEntry,
+        req: &TagRequest<'_>,
+        logger: &Logger,
+        is_foreground: bool,
     ) -> Result<PreparedTrack, SpotCensorError> {
         let track_lock = self.lock_for_track(&entry.ym_id);
         let _guard = match track_lock.lock() {
@@ -346,80 +445,237 @@ impl Downloader {
         }
 
         let (local_title, local_artist, local_album) = Self::planned_tags(entry, req);
-        let file_name = format!("sc_{}.mp3", sanitize_id(&entry.ym_id));
-        let final_path = self.paths.tracks_dir.join(&file_name);
-        let tmp_path = self.paths.staging_dir.join(format!("{file_name}.tmp"));
-
-        // If the MP3 already exists for this version and only tags changed (e.g. suffix setting),
-        // re-tag the existing file instead of re-downloading.
-        let need_download = match self.manifest.lock() {
-            Ok(guard) => guard
-                .get(&entry.ym_id)
-                .is_none_or(|m| m.url_version != entry.version)
-                || !final_path.exists()
-                || fs::metadata(&final_path).map_or(true, |m| m.len() == 0),
-            Err(_) => true,
+        let (existing_name, version_matches) = match self.manifest.lock() {
+            Ok(guard) => match guard.get(&entry.ym_id) {
+                Some(m) if is_safe_file_name(&m.file_name) => {
+                    (Some(m.file_name.clone()), m.url_version == entry.version)
+                }
+                _ => (None, false),
+            },
+            Err(_) => (None, false),
         };
+        let cached_path = existing_name
+            .as_deref()
+            .map(|name| self.paths.tracks_dir.join(name));
+        let need_download = !version_matches
+            || cached_path
+                .as_ref()
+                .is_none_or(|p| !p.exists() || fs::metadata(p).map_or(true, |m| m.len() == 0));
 
-        if need_download {
+        let (file_name, fmt, tmp_path) = if need_download {
+            if is_foreground && self.is_recently_invalid(&entry.ym_id) {
+                return Err(SpotCensorError::InvalidAudio(
+                    "track recently failed validation across all mirrors".to_string(),
+                ));
+            }
+
             logger.info(&format!(
                 "Downloading track {} ({} - {})",
                 entry.ym_id, local_artist, local_title
             ));
-            let candidates: Vec<&str> = std::iter::once(entry.audio_url.as_str())
+            let started = Instant::now();
+            let raw_candidates: Vec<&str> = std::iter::once(entry.audio_url.as_str())
                 .chain(entry.fallback_urls.iter().map(String::as_str))
                 .collect();
-            let mut downloaded_bytes: Option<Vec<u8>> = None;
-            let mut last_err: Option<SpotCensorError> = None;
 
-            for (idx, url) in candidates.iter().enumerate() {
+            let mut safe_urls: Vec<String> = Vec::with_capacity(raw_candidates.len());
+            let mut last_err: Option<SpotCensorError> = None;
+            for url in raw_candidates {
                 if !crate::db::is_safe_public_http_url(url) {
                     logger.warn(&format!(
                         "Skipped unsafe mirror URL for track {}: {url}",
                         entry.ym_id
                     ));
                     last_err = Some(SpotCensorError::Http("blocked unsafe mirror URL".to_string()));
-                    continue;
+                } else {
+                    safe_urls.push(url.to_string());
                 }
-                match self
-                    .download_bytes_fast(url, 64 * 1024 * 1024)
-                    .and_then(|bytes| {
-                        validate_mp3_magic(&bytes)?;
-                        Ok(bytes)
-                    }) {
-                    Ok(bytes) => {
-                        downloaded_bytes = Some(bytes);
-                        break;
+            }
+
+            let ordered = self.order_urls_by_health(safe_urls);
+            let mut downloaded: Option<(String, Vec<u8>, AudioFormat)> = None;
+            let mut invalid_blobs: HashSet<String> = HashSet::new();
+            let mut tested_indices: HashSet<usize> = HashSet::new();
+            let total_candidates = ordered.len();
+
+            if is_foreground && total_candidates >= 2 {
+                let idx0 = 0usize;
+                let host0 = crate::db::extract_host(&ordered[0]);
+                let idx1 = ordered
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, u)| crate::db::extract_host(u) != host0)
+                    .map_or(1, |(i, _)| i);
+
+                let cancel = Arc::new(AtomicBool::new(false));
+                let (tx, rx) = mpsc::channel::<MirrorAttemptMsg>();
+
+                let spawn_mirror = |idx: usize,
+                                    url: String,
+                                    cancel_flag: Arc<AtomicBool>,
+                                    sender: mpsc::Sender<MirrorAttemptMsg>| {
+                    let ctx = DownloadCtx {
+                        agent: self.agent.clone(),
+                        cancel: Some(cancel_flag),
+                        yield_counter: None,
+                    };
+                    std::thread::spawn(move || {
+                        let res = download_bytes_fast_ctx(&ctx, &url, 64 * 1024 * 1024);
+                        let _ = sender.send((idx, url, res));
+                    });
+                };
+
+                tested_indices.insert(idx0);
+                spawn_mirror(idx0, ordered[idx0].clone(), Arc::clone(&cancel), tx.clone());
+
+                match rx.recv_timeout(HEDGE_DELAY) {
+                    Ok((_idx, win_url, Ok((bytes, fmt)))) => {
+                        cancel.store(true, Ordering::Relaxed);
+                        self.record_url_success(&win_url);
+                        downloaded = Some((win_url, bytes, fmt));
                     }
-                    Err(err) => {
-                        if idx + 1 < candidates.len() {
-                            logger.warn(&format!(
-                                "Mirror #{}/{} failed for track {} ({url}): {err}; trying fallback...",
-                                idx + 1,
-                                candidates.len(),
-                                entry.ym_id
+                    Ok((idx, fail_url, Err(err))) => {
+                        last_err = Some(self.handle_mirror_failure(
+                            idx,
+                            total_candidates,
+                            &fail_url,
+                            err,
+                            &entry.ym_id,
+                            &mut invalid_blobs,
+                            logger,
+                        ));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let blob1 = canonical_blob_key(&ordered[idx1]);
+                        let skip1 = blob1.as_ref().is_some_and(|k| invalid_blobs.contains(k));
+                        let expected_replies = if skip1 {
+                            1usize
+                        } else {
+                            tested_indices.insert(idx1);
+                            spawn_mirror(idx1, ordered[idx1].clone(), Arc::clone(&cancel), tx);
+                            2usize
+                        };
+
+                        for _ in 0..expected_replies {
+                            if let Ok((idx, url, res)) = rx.recv() {
+                                match res {
+                                    Ok((bytes, fmt)) => {
+                                        cancel.store(true, Ordering::Relaxed);
+                                        self.record_url_success(&url);
+                                        downloaded = Some((url, bytes, fmt));
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        last_err = Some(self.handle_mirror_failure(
+                                            idx,
+                                            total_candidates,
+                                            &url,
+                                            err,
+                                            &entry.ym_id,
+                                            &mut invalid_blobs,
+                                            logger,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                }
+            }
+
+            if downloaded.is_none() {
+                let seq_ctx = DownloadCtx {
+                    agent: self.agent.clone(),
+                    cancel: None,
+                    yield_counter: if is_foreground {
+                        None
+                    } else {
+                        Some(Arc::clone(&self.active_foreground))
+                    },
+                };
+
+                for (idx, url) in ordered.iter().enumerate() {
+                    if tested_indices.contains(&idx) {
+                        continue;
+                    }
+                    let blob_key = canonical_blob_key(url);
+                    if blob_key.as_ref().is_some_and(|k| invalid_blobs.contains(k)) {
+                        continue;
+                    }
+                    match download_bytes_fast_ctx(&seq_ctx, url, 64 * 1024 * 1024) {
+                        Ok((bytes, fmt)) => {
+                            self.record_url_success(url);
+                            downloaded = Some((url.clone(), bytes, fmt));
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = Some(self.handle_mirror_failure(
+                                idx,
+                                total_candidates,
+                                url,
+                                err,
+                                &entry.ym_id,
+                                &mut invalid_blobs,
+                                logger,
                             ));
                         }
-                        last_err = Some(err);
                     }
                 }
             }
 
-            let bytes = match downloaded_bytes {
-                Some(b) => b,
+            let (winner_url, bytes, fmt) = match downloaded {
+                Some(triple) => triple,
                 None => {
-                    return Err(last_err.unwrap_or_else(|| {
+                    let err = last_err.unwrap_or_else(|| {
                         SpotCensorError::Http("no audio URL candidates available".to_string())
-                    }));
+                    });
+                    if is_foreground && matches!(err, SpotCensorError::InvalidAudio(_)) {
+                        self.mark_invalid_track(&entry.ym_id);
+                    }
+                    return Err(err);
                 }
             };
-            fs::write(&tmp_path, &bytes)?;
-        } else {
-            fs::copy(&final_path, &tmp_path)?;
-        }
 
-        if let Err(err) = write_id3_v23(
+            let host_label = crate::db::extract_host(&winner_url)
+                .unwrap_or_else(|| "mirror".to_string());
+            logger.info(&format!(
+                "Downloaded track {} from {} ({}, {} KB) in {} ms",
+                entry.ym_id,
+                host_label,
+                fmt.label(),
+                bytes.len() / 1024,
+                started.elapsed().as_millis()
+            ));
+
+            let name = format!("sc_{}.{}", sanitize_id(&entry.ym_id), fmt.extension());
+            let tmp = self.paths.staging_dir.join(format!("{name}.tmp"));
+            fs::write(&tmp, &bytes)?;
+            (name, fmt, tmp)
+        } else {
+            let name = existing_name
+                .unwrap_or_else(|| format!("sc_{}.mp3", sanitize_id(&entry.ym_id)));
+            let src = self.paths.tracks_dir.join(&name);
+            let tmp = self.paths.staging_dir.join(format!("{name}.tmp"));
+            fs::copy(&src, &tmp)?;
+            let mut header = [0u8; 16];
+            let read_len = fs::File::open(&tmp)
+                .and_then(|mut f| f.read(&mut header))
+                .unwrap_or(0);
+            let fmt = detect_audio_format(&header[..read_len]).unwrap_or_else(|_| {
+                if name.ends_with(".m4a") {
+                    AudioFormat::M4a
+                } else {
+                    AudioFormat::Mp3
+                }
+            });
+            (name, fmt, tmp)
+        };
+
+        if let Err(err) = write_audio_tags(
             &tmp_path,
+            fmt,
             &local_title,
             &local_artist,
             &local_album,
@@ -429,7 +685,17 @@ impl Downloader {
             return Err(err);
         }
 
+        let final_path = self.paths.tracks_dir.join(&file_name);
         replace_file(&tmp_path, &final_path)?;
+
+        let stale_ext = match fmt {
+            AudioFormat::Mp3 => AudioFormat::M4a.extension(),
+            AudioFormat::M4a => AudioFormat::Mp3.extension(),
+        };
+        let stale_name = format!("sc_{}.{stale_ext}", sanitize_id(&entry.ym_id));
+        if stale_name != file_name {
+            let _ = fs::remove_file(self.paths.tracks_dir.join(&stale_name));
+        }
 
         if let Ok(mut guard) = self.manifest.lock() {
             guard.insert(
@@ -503,15 +769,15 @@ impl Downloader {
             return Ok(cached);
         }
 
-        let file_name = format!("sc_{}.mp3", sanitize_id(&ym_id));
+        let bytes = fs::read(source_path)?;
+        let fmt = detect_audio_format(&bytes)?;
+        validate_decoded_payload(fmt, &bytes)?;
+        let file_name = format!("sc_{}.{}", sanitize_id(&ym_id), fmt.extension());
         let final_path = self.paths.tracks_dir.join(&file_name);
         let tmp_path = self.paths.staging_dir.join(format!("{file_name}.tmp"));
-
-        let bytes = fs::read(source_path)?;
-        validate_mp3_magic(&bytes)?;
         fs::write(&tmp_path, &bytes)?;
 
-        if let Err(err) = write_id3_v23(&tmp_path, &local_title, &local_artist, &local_album, false) {
+        if let Err(err) = write_audio_tags(&tmp_path, fmt, &local_title, &local_artist, &local_album, false) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -545,143 +811,321 @@ impl Downloader {
         })
     }
 
-    fn download_bytes_fast(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, SpotCensorError> {
-        const FIRST_CHUNK: u64 = 512 * 1024;
-        const EXTRA_WORKERS: usize = 3;
-        const MIN_PARALLEL_REMAINING: u64 = 512 * 1024;
-
-        let resp = self
-            .agent
-            .get(url)
-            .set("Range", &format!("bytes=0-{}", FIRST_CHUNK - 1))
-            .call()
-            .map_err(|e| SpotCensorError::Http(e.to_string()))?;
-
-        match resp.status() {
-            200 => {
-                let mut reader = resp.into_reader().take((max_bytes + 1) as u64);
-                let mut buf = Vec::new();
-                reader.read_to_end(&mut buf)?;
-                if buf.len() > max_bytes {
-                    return Err(SpotCensorError::InvalidAudio(
-                        "downloaded payload exceeds 64 MiB limit".to_string(),
-                    ));
-                }
-                Ok(buf)
-            }
-            206 => {
-                let total_opt = resp
-                    .header("Content-Range")
-                    .and_then(parse_content_range_total);
-                let Some(total) = total_opt else {
-                    drop(resp);
-                    return self.download_bytes(url, max_bytes);
-                };
-                if total > max_bytes as u64 {
-                    return Err(SpotCensorError::InvalidAudio(
-                        "downloaded payload exceeds 64 MiB limit".to_string(),
-                    ));
-                }
-
-                let mut chunk0 = Vec::with_capacity(FIRST_CHUNK as usize);
-                resp.into_reader()
-                    .take(FIRST_CHUNK + 1)
-                    .read_to_end(&mut chunk0)?;
-
-                let start = chunk0.len() as u64;
-                if start >= total {
-                    return Ok(chunk0);
-                }
-
-                let remaining = total - start;
-                let workers = if remaining >= MIN_PARALLEL_REMAINING {
-                    EXTRA_WORKERS
-                } else {
-                    1
-                }
-                .min(remaining as usize);
-
-                let base = remaining / (workers as u64);
-                let rem = remaining % (workers as u64);
-                let mut ranges = Vec::with_capacity(workers);
-                let mut cursor = start;
-                for idx in 0..workers {
-                    let len = base + if (idx as u64) < rem { 1 } else { 0 };
-                    let end = cursor + len - 1;
-                    ranges.push((cursor, end));
-                    cursor = end + 1;
-                }
-
-                let parts: Vec<Option<Vec<u8>>> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = ranges
-                        .iter()
-                        .map(|&(s, e)| {
-                            let agent = &self.agent;
-                            scope.spawn(move || -> Option<Vec<u8>> {
-                                let expected = (e - s + 1) as usize;
-                                let r = agent
-                                    .get(url)
-                                    .set("Range", &format!("bytes={s}-{e}"))
-                                    .call()
-                                    .ok()?;
-                                if r.status() != 206 {
-                                    return None;
-                                }
-                                let mut buf = Vec::with_capacity(expected);
-                                r.into_reader()
-                                    .take((expected + 1) as u64)
-                                    .read_to_end(&mut buf)
-                                    .ok()?;
-                                if buf.len() == expected {
-                                    Some(buf)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .collect();
-
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().ok().flatten())
-                        .collect()
-                });
-
-                if parts.iter().any(Option::is_none) {
-                    return self.download_bytes(url, max_bytes);
-                }
-
-                let mut out = Vec::with_capacity(total as usize);
-                out.extend_from_slice(&chunk0);
-                for part in parts.into_iter().flatten() {
-                    out.extend_from_slice(&part);
-                }
-                Ok(out)
-            }
-            _ => {
-                drop(resp);
-                self.download_bytes(url, max_bytes)
+    #[allow(clippy::too_many_arguments)]
+    fn handle_mirror_failure(
+        &self,
+        idx: usize,
+        total_candidates: usize,
+        url: &str,
+        err: SpotCensorError,
+        ym_id: &str,
+        invalid_blobs: &mut HashSet<String>,
+        logger: &Logger,
+    ) -> SpotCensorError {
+        self.record_url_result_error(url, &err);
+        if matches!(err, SpotCensorError::InvalidAudio(_)) {
+            if let Some(key) = canonical_blob_key(url) {
+                invalid_blobs.insert(key);
             }
         }
-    }
-
-    fn download_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, SpotCensorError> {
-        let resp = self
-            .agent
-            .get(url)
-            .call()
-            .map_err(|e| SpotCensorError::Http(e.to_string()))?;
-
-        let mut reader = resp.into_reader().take((max_bytes + 1) as u64);
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf)?;
-        if buf.len() > max_bytes {
-            return Err(SpotCensorError::InvalidAudio(
-                "downloaded payload exceeds 64 MiB limit".to_string(),
+        if idx + 1 < total_candidates {
+            logger.warn(&format!(
+                "Mirror #{}/{} failed for track {} ({url}): {err}; trying fallback...",
+                idx + 1,
+                total_candidates,
+                ym_id
             ));
         }
-        Ok(buf)
+        err
     }
+
+    fn is_recently_invalid(&self, ym_id: &str) -> bool {
+        let Ok(mut map) = self.failed_invalid.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        map.retain(|_, &mut until| until > now);
+        map.get(ym_id).is_some_and(|&until| until > now)
+    }
+
+    fn mark_invalid_track(&self, ym_id: &str) {
+        if let Ok(mut map) = self.failed_invalid.lock() {
+            map.insert(ym_id.to_string(), Instant::now() + INVALID_TRACK_TTL);
+        }
+    }
+
+    fn record_url_success(&self, url: &str) {
+        let Some(host) = crate::db::extract_host(url) else {
+            return;
+        };
+        if let Ok(mut map) = self.host_health.lock() {
+            record_host_success(&mut map, &host);
+        }
+    }
+
+    fn record_url_result_error(&self, url: &str, err: &SpotCensorError) {
+        if !should_penalize_error(err) {
+            return;
+        }
+        let Some(host) = crate::db::extract_host(url) else {
+            return;
+        };
+        if let Ok(mut map) = self.host_health.lock() {
+            record_host_failure(&mut map, &host, Instant::now());
+        }
+    }
+
+    fn order_urls_by_health(&self, urls: Vec<String>) -> Vec<String> {
+        let Ok(mut map) = self.host_health.lock() else {
+            return urls;
+        };
+        let now = Instant::now();
+        let (healthy, penalized): (Vec<String>, Vec<String>) = urls
+            .into_iter()
+            .partition(|u| {
+                crate::db::extract_host(u)
+                    .is_none_or(|h| !is_host_penalized(&mut map, &h, now))
+            });
+        healthy.into_iter().chain(penalized).collect()
+    }
+}
+
+fn should_penalize_error(err: &SpotCensorError) -> bool {
+    match err {
+        SpotCensorError::InvalidAudio(_) => false,
+        SpotCensorError::Http(msg) => {
+            !msg.contains("status code 404") && !msg.contains("cancelled")
+        }
+        SpotCensorError::Io(_) => true,
+        _ => false,
+    }
+}
+
+fn record_host_failure(map: &mut HashMap<String, HostPenalty>, host: &str, now: Instant) {
+    let entry = map.entry(host.to_string()).or_default();
+    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+    if entry.consecutive_failures >= 2 {
+        entry.penalized_until = Some(now + HOST_PENALTY_TTL);
+    }
+}
+
+fn record_host_success(map: &mut HashMap<String, HostPenalty>, host: &str) {
+    map.remove(host);
+}
+
+fn is_host_penalized(map: &mut HashMap<String, HostPenalty>, host: &str, now: Instant) -> bool {
+    let Some(entry) = map.get_mut(host) else {
+        return false;
+    };
+    if let Some(until) = entry.penalized_until {
+        if now < until {
+            return true;
+        }
+        entry.penalized_until = None;
+        entry.consecutive_failures = 0;
+    }
+    false
+}
+
+fn download_bytes_fast_ctx(
+    ctx: &DownloadCtx,
+    url: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, AudioFormat), SpotCensorError> {
+    const FIRST_CHUNK: u64 = 512 * 1024;
+    const EXTRA_WORKERS: usize = 3;
+    const MIN_PARALLEL_REMAINING: u64 = 512 * 1024;
+
+    if ctx.is_cancelled() {
+        return Err(SpotCensorError::Http("download cancelled".to_string()));
+    }
+    ctx.yield_to_foreground()?;
+
+    let resp = ctx
+        .agent
+        .get(url)
+        .set("Range", &format!("bytes=0-{}", FIRST_CHUNK - 1))
+        .call()
+        .map_err(|e| SpotCensorError::Http(e.to_string()))?;
+
+    match resp.status() {
+        200 => read_validated_stream(resp.into_reader(), max_bytes, ctx),
+        206 => {
+            let total_opt = resp
+                .header("Content-Range")
+                .and_then(parse_content_range_total);
+            let Some(total) = total_opt else {
+                drop(resp);
+                return download_bytes_ctx(ctx, url, max_bytes);
+            };
+            if total > max_bytes as u64 {
+                return Err(SpotCensorError::InvalidAudio(
+                    "downloaded payload exceeds 64 MiB limit".to_string(),
+                ));
+            }
+
+            let mut chunk0 = Vec::with_capacity(FIRST_CHUNK as usize);
+            read_chunked_into(
+                resp.into_reader(),
+                &mut chunk0,
+                FIRST_CHUNK as usize,
+                ctx,
+            )?;
+            let fmt = detect_audio_format(&chunk0)?;
+
+            let start = chunk0.len() as u64;
+            if start >= total {
+                validate_decoded_payload(fmt, &chunk0)?;
+                return Ok((chunk0, fmt));
+            }
+
+            let remaining = total - start;
+            let workers = if remaining >= MIN_PARALLEL_REMAINING {
+                EXTRA_WORKERS
+            } else {
+                1
+            }
+            .min(remaining as usize);
+
+            let base = remaining / (workers as u64);
+            let rem = remaining % (workers as u64);
+            let mut ranges = Vec::with_capacity(workers);
+            let mut cursor = start;
+            for idx in 0..workers {
+                let len = base + if (idx as u64) < rem { 1 } else { 0 };
+                let end = cursor + len - 1;
+                ranges.push((cursor, end));
+                cursor = end + 1;
+            }
+
+            let parts: Vec<Option<Vec<u8>>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = ranges
+                    .iter()
+                    .map(|&(s, e)| {
+                        scope.spawn(move || -> Option<Vec<u8>> {
+                            if ctx.is_cancelled() {
+                                return None;
+                            }
+                            let expected = (e - s + 1) as usize;
+                            let r = ctx
+                                .agent
+                                .get(url)
+                                .set("Range", &format!("bytes={s}-{e}"))
+                                .call()
+                                .ok()?;
+                            if r.status() != 206 {
+                                return None;
+                            }
+                            let mut buf = Vec::with_capacity(expected);
+                            read_chunked_into(r.into_reader(), &mut buf, expected, ctx).ok()?;
+                            if buf.len() == expected {
+                                Some(buf)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .collect();
+
+                handles
+                    .into_iter()
+                    .map(|h| h.join().ok().flatten())
+                    .collect()
+            });
+
+            if ctx.is_cancelled() {
+                return Err(SpotCensorError::Http("download cancelled".to_string()));
+            }
+            if parts.iter().any(Option::is_none) {
+                return download_bytes_ctx(ctx, url, max_bytes);
+            }
+
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(&chunk0);
+            for part in parts.into_iter().flatten() {
+                out.extend_from_slice(&part);
+            }
+            validate_decoded_payload(fmt, &out)?;
+            Ok((out, fmt))
+        }
+        _ => {
+            drop(resp);
+            download_bytes_ctx(ctx, url, max_bytes)
+        }
+    }
+}
+
+fn download_bytes_ctx(
+    ctx: &DownloadCtx,
+    url: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, AudioFormat), SpotCensorError> {
+    if ctx.is_cancelled() {
+        return Err(SpotCensorError::Http("download cancelled".to_string()));
+    }
+    ctx.yield_to_foreground()?;
+    let resp = ctx
+        .agent
+        .get(url)
+        .call()
+        .map_err(|e| SpotCensorError::Http(e.to_string()))?;
+    read_validated_stream(resp.into_reader(), max_bytes, ctx)
+}
+
+fn read_chunked_into<R: Read>(
+    mut reader: R,
+    buf: &mut Vec<u8>,
+    limit: usize,
+    ctx: &DownloadCtx,
+) -> Result<(), SpotCensorError> {
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        if ctx.is_cancelled() {
+            return Err(SpotCensorError::Http("download cancelled".to_string()));
+        }
+        ctx.yield_to_foreground()?;
+        let max_read = ((limit + 1).saturating_sub(buf.len())).min(chunk.len());
+        if max_read == 0 {
+            break;
+        }
+        let n = reader.read(&mut chunk[..max_read])?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > limit {
+            return Err(SpotCensorError::InvalidAudio(
+                "downloaded payload exceeds limit".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_validated_stream<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    ctx: &DownloadCtx,
+) -> Result<(Vec<u8>, AudioFormat), SpotCensorError> {
+    let mut prefix = [0u8; 16];
+    let mut prefix_len = 0usize;
+    while prefix_len < prefix.len() {
+        if ctx.is_cancelled() {
+            return Err(SpotCensorError::Http("download cancelled".to_string()));
+        }
+        let n = reader.read(&mut prefix[prefix_len..])?;
+        if n == 0 {
+            break;
+        }
+        prefix_len += n;
+    }
+
+    let fmt = detect_audio_format(&prefix[..prefix_len])?;
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&prefix[..prefix_len]);
+    read_chunked_into(reader, &mut buf, max_bytes, ctx)?;
+    validate_decoded_payload(fmt, &buf)?;
+    Ok((buf, fmt))
 }
 
 fn parse_content_range_total(header: &str) -> Option<u64> {
@@ -718,16 +1162,104 @@ fn sanitize_id(id: &str) -> String {
         .collect()
 }
 
-fn validate_mp3_magic(bytes: &[u8]) -> Result<(), SpotCensorError> {
-    let valid_id3 = bytes.starts_with(b"ID3");
-    let valid_mpeg_sync = bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0;
-    if valid_id3 || valid_mpeg_sync {
-        Ok(())
-    } else {
-        Err(SpotCensorError::InvalidAudio(
-            "response is not an MP3 or ID3 stream".to_string(),
-        ))
+fn canonical_blob_key(url: &str) -> Option<String> {
+    let base = url.split(['?', '#']).next()?;
+    let after_scheme = base.split_once("://")?.1;
+    let (host, rest) = after_scheme.split_once('/')?;
+    let host_lc = host.to_ascii_lowercase();
+    let parts: Vec<&str> = rest.split('/').collect();
+
+    if host_lc == "raw.githubusercontent.com" && parts.len() >= 4 {
+        let path_start = if parts.get(2) == Some(&"refs")
+            && matches!(parts.get(3).copied(), Some("heads" | "tags"))
+            && parts.len() > 5
+        {
+            5
+        } else {
+            3
+        };
+        let rel = parts[path_start..].join("/");
+        return Some(format!(
+            "gh:{}/{}/{}",
+            parts[0].to_ascii_lowercase(),
+            parts[1].to_ascii_lowercase(),
+            rel.to_ascii_lowercase()
+        ));
     }
+
+    if host_lc.ends_with(".jsdelivr.net") && parts.first() == Some(&"gh") && parts.len() >= 4 {
+        let repo = parts[2].split_once('@').map_or(parts[2], |(r, _)| r);
+        let rel = parts[3..].join("/");
+        return Some(format!(
+            "gh:{}/{}/{}",
+            parts[1].to_ascii_lowercase(),
+            repo.to_ascii_lowercase(),
+            rel.to_ascii_lowercase()
+        ));
+    }
+
+    None
+}
+
+fn mp4_has_aac_codec(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|w| w == b"mp4a")
+}
+
+fn validate_decoded_payload(fmt: AudioFormat, bytes: &[u8]) -> Result<(), SpotCensorError> {
+    if fmt == AudioFormat::M4a && !mp4_has_aac_codec(bytes) {
+        return Err(SpotCensorError::InvalidAudio(
+            "M4A container does not contain AAC (mp4a) audio".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn detect_audio_format(header: &[u8]) -> Result<AudioFormat, SpotCensorError> {
+    let valid_id3 = header.starts_with(b"ID3");
+    let valid_mpeg_sync = header.len() >= 2 && header[0] == 0xFF && (header[1] & 0xE0) == 0xE0;
+    if valid_id3 || valid_mpeg_sync {
+        return Ok(AudioFormat::Mp3);
+    }
+    if header.len() >= 8 && &header[4..8] == b"ftyp" {
+        return Ok(AudioFormat::M4a);
+    }
+    Err(SpotCensorError::InvalidAudio(
+        "response is not a supported MP3 or M4A audio stream".to_string(),
+    ))
+}
+
+fn write_audio_tags(
+    path: &Path,
+    fmt: AudioFormat,
+    title: &str,
+    artist: &str,
+    album: &str,
+    strip_pictures: bool,
+) -> Result<(), SpotCensorError> {
+    match fmt {
+        AudioFormat::Mp3 => write_id3_v23(path, title, artist, album, strip_pictures),
+        AudioFormat::M4a => write_mp4_tags(path, title, artist, album, strip_pictures),
+    }
+}
+
+fn write_mp4_tags(
+    path: &Path,
+    title: &str,
+    artist: &str,
+    album: &str,
+    strip_pictures: bool,
+) -> Result<(), SpotCensorError> {
+    let mut tag = mp4ameta::Tag::read_from_path(path)
+        .map_err(|e| SpotCensorError::InvalidAudio(format!("mp4 tag read error: {e}")))?;
+    tag.set_title(title);
+    tag.set_artist(artist);
+    tag.set_album(album);
+    if strip_pictures {
+        tag.remove_artworks();
+    }
+    tag.write_to_path(path)
+        .map_err(|e| SpotCensorError::InvalidAudio(format!("mp4 tag write error: {e}")))?;
+    Ok(())
 }
 
 fn write_id3_v23(
@@ -909,5 +1441,73 @@ mod tests {
         assert!(second.already_cached);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_audio_format_accepts_mp3_and_m4a_and_rejects_html() {
+        assert_eq!(detect_audio_format(b"ID3\x03\x00").ok(), Some(AudioFormat::Mp3));
+        assert_eq!(
+            detect_audio_format(&[0xFF, 0xFB, 0x90, 0x00]).ok(),
+            Some(AudioFormat::Mp3)
+        );
+        assert_eq!(
+            detect_audio_format(b"\x00\x00\x00\x1CftypM4A ").ok(),
+            Some(AudioFormat::M4a)
+        );
+        assert_eq!(
+            detect_audio_format(b"\x00\x00\x00\x1Cftypiso5").ok(),
+            Some(AudioFormat::M4a)
+        );
+        assert!(detect_audio_format(b"<!DOCTYPE html>").is_err());
+        assert!(detect_audio_format(b"ftyp").is_err());
+    }
+
+    #[test]
+    fn canonical_blob_key_deduplicates_jsdelivr_and_raw_github_urls() {
+        let a = canonical_blob_key(
+            "https://cdn.jsdelivr.net/gh/fcensor-data/FkCensorData_11@main/tracks/29727292?v=123",
+        );
+        let b = canonical_blob_key(
+            "https://gcore.jsdelivr.net/gh/fcensor-data/FkCensorData_11@main/tracks/29727292?v=123",
+        );
+        let c = canonical_blob_key(
+            "https://raw.githubusercontent.com/fcensor-data/FkCensorData_11/refs/heads/main/tracks/29727292?v=123",
+        );
+        let other_repo = canonical_blob_key(
+            "https://cdn.jsdelivr.net/gh/Hazzz895/FckCensorData@main/tracks/29727292",
+        );
+        assert_eq!(a.as_deref(), Some("gh:fcensor-data/fkcensordata_11/tracks/29727292"));
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert_ne!(a, other_repo);
+        assert_eq!(canonical_blob_key("https://huggingface.co/datasets/x/y/resolve/main/1"), None);
+    }
+
+    #[test]
+    fn mp4_aac_codec_check_distinguishes_aac_from_opus_and_flac() {
+        let aac_m4a = b"\x00\x00\x00\x1CftypM4A \x00\x00\x00\x20moov...mp4a\x00\x00";
+        let opus_mp4 = b"\x00\x00\x00\x1Cftypiso5\x00\x00\x00\x20moov...Opus\x00\x00";
+        let flac_mp4 = b"\x00\x00\x00\x1Cftypiso5\x00\x00\x00\x20moov...fLaC\x00\x00";
+
+        assert!(mp4_has_aac_codec(aac_m4a));
+        assert!(!mp4_has_aac_codec(opus_mp4));
+        assert!(!mp4_has_aac_codec(flac_mp4));
+        assert!(validate_decoded_payload(AudioFormat::M4a, aac_m4a).is_ok());
+        assert!(validate_decoded_payload(AudioFormat::M4a, opus_mp4).is_err());
+    }
+
+    #[test]
+    fn host_health_penalizes_after_two_failures_and_resets_on_success() {
+        let mut map = HashMap::new();
+        let t0 = Instant::now();
+
+        record_host_failure(&mut map, "slow.example", t0);
+        assert!(!is_host_penalized(&mut map, "slow.example", t0));
+
+        record_host_failure(&mut map, "slow.example", t0);
+        assert!(is_host_penalized(&mut map, "slow.example", t0));
+
+        record_host_success(&mut map, "slow.example");
+        assert!(!is_host_penalized(&mut map, "slow.example", t0));
     }
 }

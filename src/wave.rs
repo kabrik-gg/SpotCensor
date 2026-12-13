@@ -1,17 +1,34 @@
 use std::collections::HashMap;
 
+use chrono::Local;
 use serde::{Deserialize, Serialize};
 
 use crate::normalize::normalize_text;
 
-pub const RECENT_URIS_CAP: usize = 150;
+pub const RECENT_URIS_CAP: usize = 250;
 pub const DISLIKED_URIS_CAP: usize = 1000;
 
 const VALID_CHARACTERS: &[&str] = &["mix", "familiar", "discovery"];
 const VALID_LANGUAGES: &[&str] = &["all", "ru", "intl"];
 const VALID_MOODS: &[&str] = &["balanced", "energetic", "calm", "sad", "cheerful"];
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ChannelArm {
+    pub alpha: f64,
+    pub beta: f64,
+}
+
+impl Default for ChannelArm {
+    fn default() -> Self {
+        Self {
+            alpha: 2.0,
+            beta: 2.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct WaveState {
     pub character: String,
@@ -21,6 +38,8 @@ pub struct WaveState {
     pub disliked_artists: HashMap<String, i32>,
     pub liked_artists: HashMap<String, i32>,
     pub recent_uris: Vec<String>,
+    pub channel_stats: HashMap<String, ChannelArm>,
+    pub last_decay_day: Option<String>,
 }
 
 impl Default for WaveState {
@@ -33,6 +52,8 @@ impl Default for WaveState {
             disliked_artists: HashMap::new(),
             liked_artists: HashMap::new(),
             recent_uris: Vec::new(),
+            channel_stats: HashMap::new(),
+            last_decay_day: None,
         }
     }
 }
@@ -66,60 +87,114 @@ impl WaveState {
         Ok(())
     }
 
-    /// Record explicit or implicit feedback (`like`, `dislike`, `skip`, `played`) and update taste maps.
+    /// Decay learned artist and bandit weights once per calendar day.
+    pub fn apply_time_decay(&mut self) -> bool {
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        self.apply_time_decay_for_day(&today)
+    }
+
+    fn apply_time_decay_for_day(&mut self, today: &str) -> bool {
+        match self.last_decay_day.as_deref() {
+            Some(prev) if prev == today => return false,
+            Some(_) => {
+                decay_artist_map(&mut self.liked_artists, 0.92);
+                decay_artist_map(&mut self.disliked_artists, 0.92);
+                for arm in self.channel_stats.values_mut() {
+                    arm.alpha = (2.0 + (arm.alpha - 2.0) * 0.90).clamp(1.0, 60.0);
+                    arm.beta = (2.0 + (arm.beta - 2.0) * 0.90).clamp(1.0, 60.0);
+                }
+            }
+            None => {}
+        }
+        self.last_decay_day = Some(today.to_string());
+        true
+    }
+
+    /// Record explicit or implicit feedback (`like`, `replay`, `completed`, `played`, `skip`, `hard_skip`, `dislike`).
     pub fn record_feedback(
         &mut self,
         action: &str,
         track_uri: Option<&str>,
         artist: Option<&str>,
+        channel: Option<&str>,
     ) -> Result<(), String> {
-        let uri = track_uri.map(str::trim).filter(|s| !s.is_empty());
-        let artist_key = artist
-            .map(normalize_text)
-            .filter(|s| !s.is_empty());
+        self.apply_time_decay();
 
-        match action {
-            "like" => {
-                if let Some(u) = uri {
-                    self.disliked_uris.retain(|item| item != u);
-                    self.push_recent_uri(u);
-                }
-                if let Some(key) = artist_key {
-                    bump_weight(&mut self.liked_artists, &key, 3);
-                }
-            }
-            "dislike" => {
-                if let Some(u) = uri {
-                    if !self.disliked_uris.iter().any(|item| item == u) {
-                        self.disliked_uris.push(u.to_string());
-                        if self.disliked_uris.len() > DISLIKED_URIS_CAP {
-                            let excess = self.disliked_uris.len() - DISLIKED_URIS_CAP;
-                            self.disliked_uris.drain(..excess);
-                        }
+        let uri = track_uri.map(str::trim).filter(|s| !s.is_empty());
+        let artist_key = artist.map(normalize_text).filter(|s| !s.is_empty());
+        let channel_key = channel
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let (artist_liked_delta, artist_disliked_delta, arm_alpha_delta, arm_beta_delta) =
+            match action {
+                "like" => {
+                    if let Some(u) = uri {
+                        self.disliked_uris.retain(|item| item != u);
+                        self.push_recent_uri(u);
                     }
-                    self.push_recent_uri(u);
+                    (4, 0, 2.0, 0.0)
                 }
-                if let Some(key) = artist_key {
-                    bump_weight(&mut self.disliked_artists, &key, 3);
+                "replay" => {
+                    if let Some(u) = uri {
+                        self.push_recent_uri(u);
+                    }
+                    (3, 0, 1.5, 0.0)
                 }
+                "completed" => {
+                    if let Some(u) = uri {
+                        self.push_recent_uri(u);
+                    }
+                    (2, 0, 1.2, 0.0)
+                }
+                "played" => {
+                    if let Some(u) = uri {
+                        self.push_recent_uri(u);
+                    }
+                    (1, 0, 0.6, 0.0)
+                }
+                "skip" => {
+                    if let Some(u) = uri {
+                        self.push_recent_uri(u);
+                    }
+                    (0, 1, 0.0, 0.8)
+                }
+                "hard_skip" => {
+                    if let Some(u) = uri {
+                        self.push_recent_uri(u);
+                    }
+                    (0, 2, 0.0, 1.8)
+                }
+                "dislike" => {
+                    if let Some(u) = uri {
+                        if !self.disliked_uris.iter().any(|item| item == u) {
+                            self.disliked_uris.push(u.to_string());
+                            if self.disliked_uris.len() > DISLIKED_URIS_CAP {
+                                let excess = self.disliked_uris.len() - DISLIKED_URIS_CAP;
+                                self.disliked_uris.drain(..excess);
+                            }
+                        }
+                        self.push_recent_uri(u);
+                    }
+                    (0, 4, 0.0, 2.5)
+                }
+                _ => return Err(format!("Invalid wave feedback action: {action}")),
+            };
+
+        if let Some(key) = artist_key {
+            if artist_liked_delta > 0 {
+                bump_weight(&mut self.liked_artists, &key, artist_liked_delta);
             }
-            "skip" => {
-                if let Some(u) = uri {
-                    self.push_recent_uri(u);
-                }
-                if let Some(key) = artist_key {
-                    bump_weight(&mut self.disliked_artists, &key, 1);
-                }
+            if artist_disliked_delta > 0 {
+                bump_weight(&mut self.disliked_artists, &key, artist_disliked_delta);
             }
-            "played" => {
-                if let Some(u) = uri {
-                    self.push_recent_uri(u);
-                }
-                if let Some(key) = artist_key {
-                    bump_weight(&mut self.liked_artists, &key, 1);
-                }
-            }
-            _ => return Err(format!("Invalid wave feedback action: {action}")),
+        }
+
+        if let Some(ch) = channel_key {
+            let arm = self.channel_stats.entry(ch).or_default();
+            arm.alpha = (arm.alpha + arm_alpha_delta).clamp(1.0, 60.0);
+            arm.beta = (arm.beta + arm_beta_delta).clamp(1.0, 60.0);
         }
 
         Ok(())
@@ -131,6 +206,8 @@ impl WaveState {
         self.disliked_artists.clear();
         self.liked_artists.clear();
         self.recent_uris.clear();
+        self.channel_stats.clear();
+        self.last_decay_day = None;
     }
 
     fn push_recent_uri(&mut self, uri: &str) {
@@ -141,6 +218,18 @@ impl WaveState {
             self.recent_uris.drain(..excess);
         }
     }
+}
+
+fn decay_artist_map(map: &mut HashMap<String, i32>, factor: f64) {
+    map.retain(|_, w| {
+        let next = ((*w as f64) * factor).floor() as i32;
+        if next <= 0 {
+            false
+        } else {
+            *w = next;
+            true
+        }
+    });
 }
 
 fn bump_weight(map: &mut HashMap<String, i32>, key: &str, delta: i32) {
@@ -177,27 +266,27 @@ mod tests {
         let mut state = WaveState::default();
 
         state
-            .record_feedback("dislike", Some("spotify:track:1"), Some("Artist One"))
+            .record_feedback("dislike", Some("spotify:track:1"), Some("Artist One"), None)
             .expect("dislike must succeed");
         assert!(state.disliked_uris.contains(&"spotify:track:1".to_string()));
-        assert_eq!(state.disliked_artists.get("artist one"), Some(&3));
+        assert_eq!(state.disliked_artists.get("artist one"), Some(&4));
 
         state
-            .record_feedback("like", Some("spotify:track:1"), Some("Artist One"))
+            .record_feedback("like", Some("spotify:track:1"), Some("Artist One"), None)
             .expect("like must succeed");
         assert!(!state.disliked_uris.contains(&"spotify:track:1".to_string()));
-        assert_eq!(state.liked_artists.get("artist one"), Some(&3));
+        assert_eq!(state.liked_artists.get("artist one"), Some(&4));
 
         for i in 0..(RECENT_URIS_CAP + 25) {
             let uri = format!("spotify:track:{i}");
             state
-                .record_feedback("played", Some(&uri), Some("Artist Two"))
+                .record_feedback("played", Some(&uri), Some("Artist Two"), None)
                 .expect("played must succeed");
         }
         assert_eq!(state.recent_uris.len(), RECENT_URIS_CAP);
         assert_eq!(
             state.recent_uris.last().map(String::as_str),
-            Some("spotify:track:174")
+            Some("spotify:track:274")
         );
 
         state.reset_history();
@@ -205,5 +294,57 @@ mod tests {
         assert!(state.disliked_artists.is_empty());
         assert!(state.liked_artists.is_empty());
         assert!(state.recent_uris.is_empty());
+        assert!(state.channel_stats.is_empty());
+        assert!(state.last_decay_day.is_none());
+    }
+
+    #[test]
+    fn wave_feedback_updates_channel_bandit_arms_and_continuous_actions() {
+        let mut state = WaveState::default();
+
+        state
+            .record_feedback("completed", Some("spotify:track:a"), Some("Art A"), Some("related"))
+            .expect("completed must succeed");
+        state
+            .record_feedback("replay", Some("spotify:track:a"), Some("Art A"), Some("related"))
+            .expect("replay must succeed");
+        state
+            .record_feedback("hard_skip", Some("spotify:track:b"), Some("Art B"), Some("playlist"))
+            .expect("hard_skip must succeed");
+
+        let rel = state.channel_stats.get("related").expect("related arm");
+        assert!((rel.alpha - 4.7).abs() < 1e-6);
+        assert!((rel.beta - 2.0).abs() < 1e-6);
+        assert_eq!(state.liked_artists.get("art a"), Some(&5));
+
+        let pl = state.channel_stats.get("playlist").expect("playlist arm");
+        assert!((pl.alpha - 2.0).abs() < 1e-6);
+        assert!((pl.beta - 3.8).abs() < 1e-6);
+        assert_eq!(state.disliked_artists.get("art b"), Some(&2));
+    }
+
+    #[test]
+    fn wave_time_decay_attenuates_old_weights_once_per_day() {
+        let mut state = WaveState::default();
+        state.liked_artists.insert("artist x".to_string(), 20);
+        state.disliked_artists.insert("artist y".to_string(), 1);
+        state.channel_stats.insert(
+            "mix".to_string(),
+            ChannelArm {
+                alpha: 12.0,
+                beta: 2.0,
+            },
+        );
+        state.last_decay_day = Some("2026-12-12".to_string());
+
+        assert!(state.apply_time_decay_for_day("2026-12-13"));
+        assert_eq!(state.liked_artists.get("artist x"), Some(&18));
+        assert!(!state.disliked_artists.contains_key("artist y"));
+        let mix = state.channel_stats.get("mix").expect("mix arm");
+        assert!((mix.alpha - 11.0).abs() < 1e-6);
+
+        // Same day should not decay again.
+        assert!(!state.apply_time_decay_for_day("2026-12-13"));
+        assert_eq!(state.liked_artists.get("artist x"), Some(&18));
     }
 }
