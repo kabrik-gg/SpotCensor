@@ -37,21 +37,25 @@
     { id: "intl", label: "Иностранный" },
   ];
 
+  function makeWordRe(body) {
+    return new RegExp(`(?:^|[^\\p{L}\\p{N}])(?:${body})(?=$|[^\\p{L}\\p{N}])`, "iu");
+  }
+
   const MOOD_KEYWORDS = {
-    energetic: /\b(remix|club|dance|phonk|hyper|bass|edm|hard|trap|drill|rock|metal|fast|mix)\b/i,
-    calm: /\b(acoustic|lofi|lo-fi|chill|ambient|piano|sleep|soft|unplugged|instrumental|night)\b/i,
-    sad: /\b(sad|slowed|reverb|alone|cry|tears|broken|pain|dark|blue|груст|боль|один|ночь)\b/i,
-    cheerful: /\b(happy|sun|summer|party|fun|good|smile|love|shine|лето|солнц|танц)\b/i,
+    energetic: makeWordRe("remix|club|dance|phonk|hyper|bass|edm|hard|trap|drill|rock|metal|fast|mix|энерг\\p{L}*|драйв\\p{L}*|кач\\p{L}*|клуб\\p{L}*|рок"),
+    calm: makeWordRe("acoustic|lofi|lo-fi|chill|ambient|piano|sleep|soft|unplugged|instrumental|night|чи[л]{1,2}\\p{L}*|спокой\\p{L}*|релакс\\p{L}*|ноч\\p{L}*|сон"),
+    sad: makeWordRe("sad|slowed|reverb|alone|cry|tears|broken|pain|dark|blue|груст\\p{L}*|печал\\p{L}*|тоск\\p{L}*|боль\\p{L}*|один\\p{L}*|ноч\\p{L}*|дожд\\p{L}*"),
+    cheerful: makeWordRe("happy|sun|summer|party|fun|good|smile|love|shine|лет[оауе]\\p{L}*|летн\\p{L}*|солнц\\p{L}*|танц\\p{L}*|весел\\p{L}*|радост\\p{L}*|позитив\\p{L}*"),
   };
 
   const MOOD_PLAYLIST_KEYWORDS = {
-    energetic: /\b(gym|workout|phonk|dance|club|party|hard|rock|drill|trap|энерг|драйв|кач|тренир|клуб|рэп|рок)\b/i,
-    calm: /\b(chill|lofi|lo-fi|ambient|calm|sleep|acoustic|study|piano|chillout|чи[л]{1,2}|спокой|ноч|релакс|сон)\b/i,
-    sad: /\b(sad|melancholy|cry|dark|broken|alone|heartbreak|груст|печал|тоск|боль|дожд|ночь)\b/i,
-    cheerful: /\b(happy|summer|sunny|good vibes|pop|feel good|party|весел|лето|позитив|радост)\b/i,
+    energetic: makeWordRe("gym|workout|phonk|dance|club|party|hard|rock|drill|trap|энерг\\p{L}*|драйв\\p{L}*|кач\\p{L}*|тренир\\p{L}*|клуб\\p{L}*|рэп\\p{L}*|рок"),
+    calm: makeWordRe("chill|lofi|lo-fi|ambient|calm|sleep|acoustic|study|piano|chillout|чи[л]{1,2}\\p{L}*|спокой\\p{L}*|ноч\\p{L}*|релакс\\p{L}*|сон"),
+    sad: makeWordRe("sad|melancholy|cry|dark|broken|alone|heartbreak|груст\\p{L}*|печал\\p{L}*|тоск\\p{L}*|боль\\p{L}*|дожд\\p{L}*|ноч\\p{L}*"),
+    cheerful: makeWordRe("happy|summer|sunny|good vibes|pop|feel good|party|весел\\p{L}*|лет[оауе]\\p{L}*|летн\\p{L}*|позитив\\p{L}*|радост\\p{L}*"),
   };
 
-  const PERSONAL_MIX_RE = /\b(микс дня|микс |daily mix|discover weekly|daylist|release radar|открытия недели)\b/i;
+  const PERSONAL_MIX_RE = makeWordRe("микс дня|микс\\s+\\p{L}+|daily mix|discover weekly|daylist|release radar|открытия недели|радар новинок|повтор\\p{L}*");
 
   let waveState = {
     character: "mix",
@@ -83,6 +87,10 @@
   let poolBuiltAt = 0;
   let poolSeedKey = "";
   let animFrameId = 0;
+  let canvasResizeObserver = null;
+  let lastCanvasFrameTs = 0;
+  let lastRenderedSettingsKey = "";
+  let mountObserverTarget = null;
   let canvasBlobs = [];
   let mountObserver = null;
   let mountDebounceTimer = 0;
@@ -103,6 +111,16 @@
   const sessionClusterBoost = new Map();
   const sessionChannelDelta = new Map();
   const trackMetaByUri = new Map();
+  const replacementOrigByUri = new Map();
+
+  let waveSessionGen = 0;
+  let pendingQueueTimer = 0;
+  let pendingPivotTimer = 0;
+  let pendingStallTimer = 0;
+  let pendingWaveRestart = false;
+  let pendingStartUri = "";
+  let pendingBackTargetUri = "";
+  let pendingBackTimeout = 0;
 
   window.__spotcensorWaveActive = () => waveSessionActive;
   window.__spotcensorWaveGetTrackMeta = (uri) => {
@@ -111,10 +129,18 @@
     return m ? { title: m.title || "", artist: m.artist || "" } : null;
   };
   window.__spotcensorWaveRegisterReplacement = (origUri, replacementUri) => {
-    if (replacementUri && waveSessionActive) {
-      sessionUris.add(replacementUri);
-      if (origUri && trackMetaByUri.has(origUri) && !trackMetaByUri.has(replacementUri)) {
-        trackMetaByUri.set(replacementUri, { ...trackMetaByUri.get(origUri) });
+    if (replacementUri) {
+      if (origUri) {
+        if (replacementOrigByUri.size >= 500) {
+          replacementOrigByUri.delete(replacementOrigByUri.keys().next().value);
+        }
+        replacementOrigByUri.set(replacementUri, origUri);
+      }
+      if (waveSessionActive) {
+        sessionUris.add(replacementUri);
+        if (origUri && trackMetaByUri.has(origUri) && !trackMetaByUri.has(replacementUri)) {
+          trackMetaByUri.set(replacementUri, { ...trackMetaByUri.get(origUri) });
+        }
       }
     }
   };
@@ -151,9 +177,61 @@
     return String(value)
       .toLowerCase()
       .replace(/ё/g, "е")
-      .replace(/[^a-zа-я0-9\s]/gi, " ")
-      .replace(/\s+/g, " ")
-      .trim();
+      .replace(/['’`ʼ‘]/g, "")
+      .replace(/[^\p{L}\p{N}]+/gu, " ")
+      .trim()
+      .replace(/\s+/g, " ");
+  }
+
+  function extractPrimaryArtist(artist) {
+    return String(artist || "").split(",")[0].trim();
+  }
+
+  function findFirstRealQueueItem(items) {
+    if (!Array.isArray(items)) return null;
+    for (const raw of items) {
+      const t = raw && (raw.contextTrack || raw);
+      const uri = t && typeof t.uri === "string" ? t.uri : "";
+      if (uri.startsWith("spotify:track:") || uri.startsWith("spotify:local:")) {
+        return t;
+      }
+    }
+    return null;
+  }
+
+  function clearWaveTimers() {
+    if (pendingQueueTimer) {
+      clearTimeout(pendingQueueTimer);
+      pendingQueueTimer = 0;
+    }
+    if (pendingPivotTimer) {
+      clearTimeout(pendingPivotTimer);
+      pendingPivotTimer = 0;
+    }
+    if (pendingStallTimer) {
+      clearTimeout(pendingStallTimer);
+      pendingStallTimer = 0;
+    }
+  }
+
+  function sleepTracked(ms) {
+    return new Promise((resolve) => {
+      if (pendingQueueTimer) {
+        clearTimeout(pendingQueueTimer);
+      }
+      pendingQueueTimer = setTimeout(() => {
+        pendingQueueTimer = 0;
+        resolve();
+      }, ms);
+    });
+  }
+
+  function resetSessionBoosts() {
+    consecutiveSkips = 0;
+    sessionArtistBoost.clear();
+    sessionClusterBoost.clear();
+    recentWindow = [];
+    sessionRecentLikedSeed = null;
   }
 
   function stripSpotcensorTag(title) {
@@ -176,13 +254,21 @@
   function logWave(message, level) {
     fetch(`${API_BASE}/api/log`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-SpotCensor-Client": "1",
+      },
       body: JSON.stringify({ level: level || "info", message: String(message || "") }),
+      cache: "no-store",
     }).catch(() => {});
   }
 
   async function apiGet(path) {
-    const res = await fetch(`${API_BASE}${path}`, { method: "GET" });
+    const res = await fetch(`${API_BASE}${path}`, {
+      method: "GET",
+      headers: { "X-SpotCensor-Client": "1" },
+      cache: "no-store",
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
   }
@@ -190,8 +276,12 @@
   async function apiPost(path, body) {
     const res = await fetch(`${API_BASE}${path}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-SpotCensor-Client": "1",
+      },
       body: JSON.stringify(body || {}),
+      cache: "no-store",
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
@@ -295,7 +385,7 @@
       uri: rawUri,
       title,
       artist,
-      artistKey: normalizeText(artist.split(",")[0] || artist),
+      artistKey: normalizeText(extractPrimaryArtist(artist)),
       artistUri,
       album: albumName,
       albumKey,
@@ -323,7 +413,7 @@
       artist: track.artist || "",
       channel: track.channel || track.source || "mix",
       seedCluster: track.seedCluster || "",
-      artistKey: track.artistKey || normalizeText(track.artist),
+      artistKey: track.artistKey || normalizeText(extractPrimaryArtist(track.artist)),
       albumKey: track.albumKey || "",
       source: track.source || "discovery",
     });
@@ -944,13 +1034,21 @@
   }
 
   async function startWave(forceRefresh) {
-    if (waveBusy) return;
+    if (waveBusy) {
+      pendingWaveRestart = true;
+      return;
+    }
     waveBusy = true;
+    const gen = ++waveSessionGen;
+    clearWaveTimers();
+    resetSessionBoosts();
     renderHeroState();
 
     try {
       await loadWaveState();
+      if (gen !== waveSessionGen) return;
       const pool = await buildCandidatePool(Boolean(forceRefresh));
+      if (gen !== waveSessionGen) return;
       const batch = rankAndPickBatch(pool, BATCH_SIZE);
       if (batch.length === 0) {
         notify("Не удалось подобрать треки для Волны", true);
@@ -961,30 +1059,44 @@
       try {
         await Spicetify?.Platform?.PlayerAPI?.clearQueue?.();
       } catch (_) {}
+      if (gen !== waveSessionGen) return;
 
       waveSessionActive = true;
-      sessionUris = new Set(batch.map((t) => t.uri));
-      queuedWaveUris = rest.map((t) => t.uri);
+      sessionUris = new Set([first.uri]);
+      queuedWaveUris = [];
       waveHistory = [first.uri];
       waveHistoryIndex = 0;
       waveContextUri = first.uri;
+      pendingStartUri = first.uri;
       lastSeekZeroAt = 0;
       navigatingWaveHistory = false;
       startingWaveTimestamp = Date.now();
 
       await Spicetify.Player.playUri(first.uri);
-      waveContextUri = Spicetify?.Player?.data?.context?.uri || first.uri;
+      if (gen !== waveSessionGen || !waveSessionActive) return;
 
       if (rest.length > 0) {
-        setTimeout(() => {
-          addTracksToSpotifyQueue(rest).catch(() => {});
-        }, 250);
+        await sleepTracked(250);
+        if (gen !== waveSessionGen || !waveSessionActive) return;
+        try {
+          await addTracksToSpotifyQueue(rest);
+          if (gen === waveSessionGen && waveSessionActive) {
+            for (const t of rest) {
+              sessionUris.add(t.uri);
+              queuedWaveUris.push(t.uri);
+            }
+          }
+        } catch (_) {}
       }
     } catch (_) {
       notify("Ошибка запуска Моей волны", true);
     } finally {
       waveBusy = false;
       renderHeroState();
+      if (pendingWaveRestart) {
+        pendingWaveRestart = false;
+        void startWave(true);
+      }
     }
   }
 
@@ -993,17 +1105,21 @@
     const upcoming = getRealUpcomingQueueCount();
     if (upcoming > REFILL_THRESHOLD) return;
 
+    const gen = waveSessionGen;
     waveBusy = true;
     try {
       const pool = await buildCandidatePool(false);
+      if (gen !== waveSessionGen || !waveSessionActive) return;
       const nextBatch = rankAndPickBatch(pool, BATCH_SIZE);
       if (nextBatch.length > 0) {
-        for (const t of nextBatch) {
-          sessionUris.add(t.uri);
-          queuedWaveUris.push(t.uri);
-        }
         await addTracksToSpotifyQueue(nextBatch);
-        logWave(`Wave refill: +${nextBatch.length} tracks (upcoming=${upcoming})`);
+        if (gen === waveSessionGen && waveSessionActive) {
+          for (const t of nextBatch) {
+            sessionUris.add(t.uri);
+            queuedWaveUris.push(t.uri);
+          }
+          logWave(`Wave refill: +${nextBatch.length} tracks (upcoming=${upcoming})`);
+        }
       }
     } catch (_) {
     } finally {
@@ -1013,22 +1129,23 @@
 
   async function continueWaveFromStall() {
     if (!waveSessionActive || waveBusy) return;
+    const gen = waveSessionGen;
     waveBusy = true;
     renderHeroState();
     try {
       let pool = await buildCandidatePool(false);
+      if (gen !== waveSessionGen || !waveSessionActive) return;
       let batch = rankAndPickBatch(pool, BATCH_SIZE);
       if (batch.length === 0) {
         pool = await buildCandidatePool(true);
+        if (gen !== waveSessionGen || !waveSessionActive) return;
         batch = rankAndPickBatch(pool, BATCH_SIZE);
       }
       if (batch.length === 0) return;
 
       const [first, ...rest] = batch;
-      for (const t of batch) {
-        sessionUris.add(t.uri);
-      }
-      queuedWaveUris = rest.map((t) => t.uri);
+      sessionUris.add(first.uri);
+      queuedWaveUris = [];
       if (waveHistory[waveHistoryIndex] !== first.uri) {
         waveHistory = waveHistory.slice(0, waveHistoryIndex + 1);
         waveHistory.push(first.uri);
@@ -1036,13 +1153,22 @@
         waveHistoryIndex = waveHistory.length - 1;
       }
       waveContextUri = first.uri;
+      pendingStartUri = first.uri;
       startingWaveTimestamp = Date.now();
       await Spicetify.Player.playUri(first.uri);
-      waveContextUri = Spicetify?.Player?.data?.context?.uri || first.uri;
+      if (gen !== waveSessionGen || !waveSessionActive) return;
       if (rest.length > 0) {
-        setTimeout(() => {
-          addTracksToSpotifyQueue(rest).catch(() => {});
-        }, 250);
+        await sleepTracked(250);
+        if (gen !== waveSessionGen || !waveSessionActive) return;
+        try {
+          await addTracksToSpotifyQueue(rest);
+          if (gen === waveSessionGen && waveSessionActive) {
+            for (const t of rest) {
+              sessionUris.add(t.uri);
+              queuedWaveUris.push(t.uri);
+            }
+          }
+        } catch (_) {}
       }
     } catch (_) {
     } finally {
@@ -1057,23 +1183,36 @@
     const meta = trackMetaByUri.get(canonicalUri);
     const channel = meta?.channel || "mix";
 
+    let dAlpha = 0;
+    let dBeta = 0;
+    if (action === "like") dAlpha = 2.0;
+    else if (action === "replay") dAlpha = 1.5;
+    else if (action === "completed") dAlpha = 1.2;
+    else if (action === "played") dAlpha = 0.6;
+    else if (action === "skip") dBeta = 0.8;
+    else if (action === "hard_skip") dBeta = 1.8;
+    else if (action === "dislike") dBeta = 2.5;
+
     const curDelta = sessionChannelDelta.get(channel) || { alpha: 0, beta: 0 };
-    if (action === "like") curDelta.alpha += 2.0;
-    else if (action === "replay") curDelta.alpha += 1.5;
-    else if (action === "completed") curDelta.alpha += 1.2;
-    else if (action === "played") curDelta.alpha += 0.6;
-    else if (action === "skip") curDelta.beta += 0.8;
-    else if (action === "hard_skip") curDelta.beta += 1.8;
-    else if (action === "dislike") curDelta.beta += 2.5;
+    curDelta.alpha += dAlpha;
+    curDelta.beta += dBeta;
     sessionChannelDelta.set(channel, curDelta);
 
     try {
       const updated = await apiPost("/api/wave/feedback", {
         action,
         trackUri: canonicalUri,
-        artist: track.artist,
+        artist: extractPrimaryArtist(track.artist),
         channel,
       });
+      const latest = sessionChannelDelta.get(channel);
+      if (latest) {
+        latest.alpha = Math.max(0, latest.alpha - dAlpha);
+        latest.beta = Math.max(0, latest.beta - dBeta);
+        if (latest.alpha <= 1e-6 && latest.beta <= 1e-6) {
+          sessionChannelDelta.delete(channel);
+        }
+      }
       if (updated && typeof updated === "object") {
         waveState = { ...waveState, ...updated };
       }
@@ -1083,21 +1222,26 @@
 
   async function pivotWaveQueue() {
     if (!waveSessionActive || waveBusy) return;
+    const gen = waveSessionGen;
     waveBusy = true;
     try {
       try {
         await Spicetify?.Platform?.PlayerAPI?.clearQueue?.();
       } catch (_) {}
+      if (gen !== waveSessionGen || !waveSessionActive) return;
       const pool = await buildCandidatePool(false);
+      if (gen !== waveSessionGen || !waveSessionActive) return;
       const batch = rankAndPickBatch(pool, BATCH_SIZE);
       if (batch.length > 0) {
-        for (const t of batch) {
-          sessionUris.add(t.uri);
-        }
-        queuedWaveUris = batch.map((t) => t.uri);
         await addTracksToSpotifyQueue(batch);
-        consecutiveSkips = 0;
-        logWave(`Wave v2 pivot: re-ranked queue (+${batch.length})`);
+        if (gen === waveSessionGen && waveSessionActive) {
+          for (const t of batch) {
+            sessionUris.add(t.uri);
+          }
+          queuedWaveUris = batch.map((t) => t.uri);
+          consecutiveSkips = 0;
+          logWave(`Wave v2 pivot: re-ranked queue (+${batch.length})`);
+        }
       }
     } catch (_) {
     } finally {
@@ -1146,6 +1290,11 @@
         waveState = { ...waveState, ...updated };
       }
       sessionUris.clear();
+      const curTrack = getCurrentPlayerTrack();
+      if (waveSessionActive && curTrack) {
+        if (curTrack.canonicalUri) sessionUris.add(curTrack.canonicalUri);
+        if (curTrack.rawUri) sessionUris.add(curTrack.rawUri);
+      }
       sessionArtistBoost.clear();
       sessionClusterBoost.clear();
       sessionChannelDelta.clear();
@@ -1166,7 +1315,7 @@
     if (!track) return;
     lastActionTrack = { uri: track.canonicalUri, state: "like" };
     const meta = trackMetaByUri.get(track.canonicalUri);
-    const artistKey = meta?.artistKey || normalizeText(track.artist.split(",")[0] || track.artist);
+    const artistKey = meta?.artistKey || normalizeText(extractPrimaryArtist(track.artist));
     bumpSessionMap(sessionArtistBoost, artistKey, 14, -30, 35);
     if (meta?.seedCluster) {
       bumpSessionMap(sessionClusterBoost, meta.seedCluster, 12, -30, 30);
@@ -1194,7 +1343,7 @@
     if (!track) return;
     lastActionTrack = { uri: track.canonicalUri, state: "dislike" };
     const meta = trackMetaByUri.get(track.canonicalUri);
-    const artistKey = meta?.artistKey || normalizeText(track.artist.split(",")[0] || track.artist);
+    const artistKey = meta?.artistKey || normalizeText(extractPrimaryArtist(track.artist));
     bumpSessionMap(sessionArtistBoost, artistKey, -20, -35, 35);
     if (meta?.seedCluster) {
       bumpSessionMap(sessionClusterBoost, meta.seedCluster, -16, -35, 30);
@@ -1208,8 +1357,13 @@
     } else {
       Spicetify.Player.next();
       if (waveSessionActive) {
-        setTimeout(() => {
-          void pivotWaveQueue();
+        if (pendingPivotTimer) clearTimeout(pendingPivotTimer);
+        const gen = waveSessionGen;
+        pendingPivotTimer = setTimeout(() => {
+          pendingPivotTimer = 0;
+          if (gen === waveSessionGen && waveSessionActive) {
+            void pivotWaveQueue();
+          }
         }, 250);
       }
     }
@@ -1247,24 +1401,94 @@
     await startWave(true);
   }
 
+  function syncTrackedPlayTime() {
+    if (!trackedWaveItem) return;
+    const now = Date.now();
+    const isPlaying = Boolean(Spicetify?.Player?.isPlaying?.());
+    if (trackedWaveItem.playingSince) {
+      trackedWaveItem.accumulatedPlayMs += Math.max(0, now - trackedWaveItem.playingSince);
+      trackedWaveItem.playingSince = isPlaying ? now : 0;
+    } else if (isPlaying) {
+      trackedWaveItem.playingSince = now;
+    }
+  }
+
+  function getTrackedElapsedMs(tracked, now) {
+    if (!tracked) return 0;
+    let total = tracked.accumulatedPlayMs || 0;
+    if (tracked.playingSince) {
+      total += Math.max(0, now - tracked.playingSince);
+    }
+    return total;
+  }
+
+  function onPlayPause() {
+    syncTrackedPlayTime();
+    renderHeroState();
+    startCanvasLoop();
+  }
+
   function onSongChange() {
     const prev = trackedWaveItem;
     const now = Date.now();
     const current = getCurrentPlayerTrack();
+    const curContextUri = Spicetify?.Player?.data?.context?.uri || "";
+
+    if (pendingStartUri && current && (current.canonicalUri === pendingStartUri || current.rawUri === pendingStartUri)) {
+      waveContextUri = curContextUri || current.canonicalUri;
+      pendingStartUri = "";
+    }
+
+    if (pendingBackTargetUri && current && current.canonicalUri === pendingBackTargetUri) {
+      pendingBackTargetUri = "";
+      handlingWaveBack = false;
+      if (pendingBackTimeout) {
+        clearTimeout(pendingBackTimeout);
+        pendingBackTimeout = 0;
+      }
+    }
+
+    const isSameTrackSwap = Boolean(
+      prev?.track &&
+      current &&
+      current.rawUri !== prev.track.rawUri &&
+      (current.canonicalUri === prev.track.canonicalUri ||
+        replacementOrigByUri.get(current.rawUri) === prev.track.canonicalUri ||
+        replacementOrigByUri.get(current.canonicalUri) === prev.track.canonicalUri ||
+        (current.rawUri.startsWith("spotify:local:") &&
+          normalizeText(current.title) === normalizeText(prev.track.title)))
+    );
+
+    if (isSameTrackSwap) {
+      if (waveSessionActive) {
+        sessionUris.add(current.rawUri);
+        if (current.canonicalUri) sessionUris.add(current.canonicalUri);
+      }
+      trackedWaveItem = {
+        ...prev,
+        track: current,
+        playingSince: Spicetify?.Player?.isPlaying?.() ? now : 0,
+      };
+      renderHeroState();
+      return;
+    }
+
     const isHistoryJump = navigatingWaveHistory;
     navigatingWaveHistory = false;
     let shouldPivot = false;
 
-    decaySessionMaps();
+    if (waveSessionActive) {
+      decaySessionMaps();
+    }
 
     if (!isHistoryJump && prev && prev.track) {
-      const elapsed = now - prev.startedAt;
+      const elapsed = getTrackedElapsedMs(prev, now);
       const durationMs = prev.track.durationMs || 180000;
       const skipThreshold = Math.min(durationMs * 0.4, 25000);
       const completedThreshold = Math.min(durationMs * 0.85, 120000);
       const prevMeta = trackMetaByUri.get(prev.track.canonicalUri);
       const prevArtistKey =
-        prevMeta?.artistKey || normalizeText(prev.track.artist.split(",")[0] || prev.track.artist);
+        prevMeta?.artistKey || normalizeText(extractPrimaryArtist(prev.track.artist));
       const prevCluster = prevMeta?.seedCluster || "";
 
       if (prev.wasFromBack && elapsed >= 20000) {
@@ -1314,7 +1538,6 @@
       item?.provider === "queue" ||
       item?.metadata?.is_queued === "true" ||
       item?.metadata?.is_queued === true;
-    const curContextUri = Spicetify?.Player?.data?.context?.uri || "";
     const sameContext = Boolean(waveContextUri && curContextUri === waveContextUri);
 
     const isLocalSwapOfTracked =
@@ -1357,17 +1580,32 @@
       }
       const wasBack = returnedViaBack;
       returnedViaBack = false;
-      trackedWaveItem = { track: current, startedAt: now, wasFromBack: wasBack };
+      trackedWaveItem = {
+        track: current,
+        startedAt: now,
+        accumulatedPlayMs: 0,
+        playingSince: Spicetify?.Player?.isPlaying?.() ? now : 0,
+        wasFromBack: wasBack,
+      };
       if (shouldPivot) {
-        setTimeout(() => {
-          void pivotWaveQueue();
+        if (pendingPivotTimer) clearTimeout(pendingPivotTimer);
+        const gen = waveSessionGen;
+        pendingPivotTimer = setTimeout(() => {
+          pendingPivotTimer = 0;
+          if (gen === waveSessionGen && waveSessionActive) {
+            void pivotWaveQueue();
+          }
         }, 180);
       } else {
         refillWaveQueueIfNeeded();
       }
       if (!isHistoryJump && waveHistory.length > 1 && current.canonicalUri === waveContextUri) {
-        setTimeout(() => {
+        if (pendingStallTimer) clearTimeout(pendingStallTimer);
+        const gen = waveSessionGen;
+        pendingStallTimer = setTimeout(() => {
+          pendingStallTimer = 0;
           if (
+            gen === waveSessionGen &&
             waveSessionActive &&
             !Spicetify?.Player?.isPlaying?.() &&
             Number(Spicetify?.Player?.getProgress?.() || 0) < 1000 &&
@@ -1383,10 +1621,14 @@
       trackedWaveItem = null;
       if (waveSessionActive && now - startingWaveTimestamp > 4000) {
         logWave(`Wave session ended (external context: ${curContextUri || current.rawUri})`);
+        waveSessionGen += 1;
+        clearWaveTimers();
+        resetSessionBoosts();
         waveSessionActive = false;
         waveHistory = [];
         waveHistoryIndex = -1;
         waveContextUri = "";
+        pendingStartUri = "";
         navigatingWaveHistory = false;
       }
     }
@@ -1397,6 +1639,11 @@
   async function goToPreviousWaveTrack() {
     if (handlingWaveBack) return;
     handlingWaveBack = true;
+    let awaitingSongChange = false;
+
+    const savedHistoryIndex = waveHistoryIndex;
+    const savedQueuedUris = [...queuedWaveUris];
+    const savedReturnedViaBack = returnedViaBack;
 
     try {
       const rawProgress = Number(Spicetify?.Player?.getProgress?.() || 0);
@@ -1434,6 +1681,15 @@
       startingWaveTimestamp = Date.now();
       sessionUris.add(prevUri);
 
+      pendingBackTargetUri = prevUri;
+      awaitingSongChange = true;
+      if (pendingBackTimeout) clearTimeout(pendingBackTimeout);
+      pendingBackTimeout = setTimeout(() => {
+        pendingBackTimeout = 0;
+        pendingBackTargetUri = "";
+        handlingWaveBack = false;
+      }, 1500);
+
       const items = [{ uri: prevUri }];
       if (currentUri && currentUri.startsWith("spotify:track:") && currentUri !== prevUri) {
         items.push({ uri: currentUri });
@@ -1443,8 +1699,7 @@
       }
 
       const PlayerAPI = Spicetify?.Platform?.PlayerAPI;
-      const nextItem = Spicetify?.Queue?.nextTracks?.[0];
-      const beforeTarget = nextItem?.contextTrack || nextItem;
+      const beforeTarget = findFirstRealQueueItem(Spicetify?.Queue?.nextTracks);
 
       if (
         PlayerAPI &&
@@ -1462,7 +1717,11 @@
         } catch (_) {}
       }
 
+      const gen = waveSessionGen;
       waveContextUri = prevUri;
+      try {
+        await PlayerAPI?.clearQueue?.();
+      } catch (_) {}
       await Spicetify.Player.playUri(prevUri);
       const requeue = items.slice(1).concat(
         queuedWaveUris
@@ -1472,13 +1731,26 @@
       );
       if (requeue.length > 0) {
         setTimeout(() => {
-          addTracksToSpotifyQueue(requeue).catch(() => {});
+          if (gen === waveSessionGen && waveSessionActive) {
+            addTracksToSpotifyQueue(requeue).catch(() => {});
+          }
         }, 350);
       }
     } catch (_) {
+      waveHistoryIndex = savedHistoryIndex;
+      queuedWaveUris = savedQueuedUris;
+      returnedViaBack = savedReturnedViaBack;
       navigatingWaveHistory = false;
+      awaitingSongChange = false;
+      pendingBackTargetUri = "";
+      if (pendingBackTimeout) {
+        clearTimeout(pendingBackTimeout);
+        pendingBackTimeout = 0;
+      }
     } finally {
-      handlingWaveBack = false;
+      if (!awaitingSongChange) {
+        handlingWaveBack = false;
+      }
     }
   }
 
@@ -1493,8 +1765,27 @@
 
   function installWaveBackInterceptor() {
     let hooked = false;
+    const PlayerAPI = Spicetify?.Platform?.PlayerAPI;
+    if (
+      PlayerAPI &&
+      typeof PlayerAPI.skipToPrevious === "function" &&
+      !PlayerAPI.skipToPrevious.__scwWaveBackWrapped
+    ) {
+      const origSkipToPrevious = PlayerAPI.skipToPrevious;
+      const wrappedSkipToPrevious = function () {
+        if (waveSessionActive && waveHistory.length > 0) {
+          triggerWaveBack();
+          return Promise.resolve();
+        }
+        return origSkipToPrevious.apply(this, arguments);
+      };
+      wrappedSkipToPrevious.__scwWaveBackWrapped = true;
+      PlayerAPI.skipToPrevious = wrappedSkipToPrevious;
+      hooked = true;
+    }
+
     const emitters = new Set([
-      Spicetify?.Platform?.PlayerAPI?.getEvents?.(),
+      PlayerAPI?.getEvents?.(),
       Spicetify?.Player?.origin?.getEvents?.(),
     ]);
 
@@ -1510,8 +1801,12 @@
           waveSessionActive &&
           waveHistory.length > 0
         ) {
-          ev.preventDefault();
-          ev.stopImmediatePropagation?.();
+          try {
+            ev?.preventDefault?.();
+          } catch (_) {}
+          try {
+            ev?.stopImmediatePropagation?.();
+          } catch (_) {}
           triggerWaveBack();
         } else if (ev?.data?.action === "skipToNext" && waveSessionActive) {
           setTimeout(refillWaveQueueIfNeeded, 200);
@@ -1556,6 +1851,19 @@
       cancelAnimationFrame(animFrameId);
       animFrameId = 0;
     }
+    if (canvasResizeObserver) {
+      canvasResizeObserver.disconnect();
+      canvasResizeObserver = null;
+    }
+  }
+
+  function shouldAnimateCanvas() {
+    return (
+      !document.hidden &&
+      waveSessionActive &&
+      !isCollapsed &&
+      Boolean(Spicetify?.Player?.isPlaying?.())
+    );
   }
 
   function startCanvasLoop() {
@@ -1578,27 +1886,32 @@
     };
 
     resize();
+    if (typeof ResizeObserver === "function") {
+      canvasResizeObserver = new ResizeObserver(() => {
+        resize();
+        if (!animFrameId) {
+          drawCanvasFrame(0);
+        }
+      });
+      canvasResizeObserver.observe(canvas);
+    }
 
-    const frame = () => {
-      if (!document.body.contains(canvas) || document.hidden) {
-        animFrameId = 0;
-        return;
-      }
-      resize();
+    const drawCanvasFrame = (dtSec) => {
       const palette = MOOD_PALETTES[waveState.mood] || MOOD_PALETTES.balanced;
       const isPlaying = Boolean(waveSessionActive && Spicetify?.Player?.isPlaying?.());
-      const speed = isPlaying ? 1.85 : 0.75;
+      const speed = (isPlaying ? 1.85 : 0.75) * dtSec * 60;
 
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.fillStyle = "#121212";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
       ctx.globalCompositeOperation = "screen";
       canvasBlobs.forEach((blob, idx) => {
-        blob.x += blob.vx * speed;
-        blob.y += blob.vy * speed;
-        if (blob.x < 0 || blob.x > canvas.width) blob.vx *= -1;
-        if (blob.y < 0 || blob.y > canvas.height) blob.vy *= -1;
+        if (speed > 0) {
+          blob.x += blob.vx * speed;
+          blob.y += blob.vy * speed;
+          if (blob.x < 0 || blob.x > canvas.width) blob.vx *= -1;
+          if (blob.y < 0 || blob.y > canvas.height) blob.vy *= -1;
+        }
 
         const color = palette[idx % palette.length];
         const grad = ctx.createRadialGradient(
@@ -1618,7 +1931,25 @@
         ctx.fill();
       });
       ctx.globalCompositeOperation = "source-over";
+    };
 
+    drawCanvasFrame(0);
+    if (!shouldAnimateCanvas()) {
+      return;
+    }
+
+    lastCanvasFrameTs = performance.now();
+    const frame = (ts) => {
+      if (!document.body.contains(canvas) || !shouldAnimateCanvas()) {
+        animFrameId = 0;
+        return;
+      }
+      const elapsed = ts - lastCanvasFrameTs;
+      if (elapsed >= 45) {
+        lastCanvasFrameTs = ts;
+        const dtSec = Math.min(0.1, elapsed / 1000);
+        drawCanvasFrame(dtSec);
+      }
       animFrameId = requestAnimationFrame(frame);
     };
 
@@ -1631,12 +1962,12 @@
     style.id = STYLE_ID;
     style.textContent = `
       .${GRID_CLASS} {
-        grid-template:
+        grid-template-areas: var(--scw-grid-areas,
           "top-banner top-banner top-banner top-banner"
           "global-nav global-nav global-nav global-nav"
-          "left-sidebar wave-sidebar main-view right-sidebar" 1fr
-          "now-playing-bar now-playing-bar now-playing-bar now-playing-bar"
-          / auto auto 1fr !important;
+          "left-sidebar wave-sidebar main-view right-sidebar"
+          "now-playing-bar now-playing-bar now-playing-bar now-playing-bar") !important;
+        grid-template-columns: var(--scw-grid-cols, auto auto 1fr auto) !important;
       }
       #${HERO_ID} {
         grid-area: wave-sidebar;
@@ -1665,8 +1996,7 @@
         display: block;
         pointer-events: none;
         opacity: 0.72;
-        filter: blur(28px) saturate(1.1);
-        transform: scale(1.1);
+        transform: scale(1.06);
       }
       #${HERO_ID} .scw-scrim {
         position: absolute;
@@ -2039,6 +2369,7 @@
           localStorage.setItem(COLLAPSE_STORAGE_KEY, isCollapsed ? "1" : "0");
         } catch (_) {}
         renderHeroState();
+        startCanvasLoop();
       } else if (action === "toggle-settings") {
         settingsOpen = !settingsOpen;
         renderHeroState();
@@ -2125,9 +2456,16 @@
     const charBox = hero.querySelector('[data-wave-pills="character"]');
     const moodBox = hero.querySelector('[data-wave-pills="mood"]');
     const langBox = hero.querySelector('[data-wave-pills="language"]');
-    if (charBox) charBox.innerHTML = buildPills("character", CHARACTER_OPTIONS, waveState.character);
-    if (moodBox) moodBox.innerHTML = buildPills("mood", MOOD_OPTIONS, waveState.mood);
-    if (langBox) langBox.innerHTML = buildPills("language", LANGUAGE_OPTIONS, waveState.language);
+    const settingsKey = `${waveState.character}|${waveState.mood}|${waveState.language}`;
+    if (
+      settingsKey !== lastRenderedSettingsKey ||
+      (charBox && charBox.childElementCount === 0)
+    ) {
+      lastRenderedSettingsKey = settingsKey;
+      if (charBox) charBox.innerHTML = buildPills("character", CHARACTER_OPTIONS, waveState.character);
+      if (moodBox) moodBox.innerHTML = buildPills("mood", MOOD_OPTIONS, waveState.mood);
+      if (langBox) langBox.innerHTML = buildPills("language", LANGUAGE_OPTIONS, waveState.language);
+    }
 
     const dislikedEl = hero.querySelector(".scw-disliked-count");
     if (dislikedEl) {
@@ -2137,15 +2475,59 @@
   }
 
   function findSidebarGridAnchor() {
-    const mainView = document.querySelector(".Root__main-view");
-    if (mainView?.parentElement) {
-      return { container: mainView.parentElement, before: mainView };
-    }
     const topContainer = document.querySelector(".Root__top-container");
     if (topContainer) {
       return { container: topContainer, before: topContainer.querySelector(".Root__main-view") };
     }
+    const mainView = document.querySelector(".Root__main-view");
+    if (mainView?.parentElement?.classList?.contains("Root__top-container")) {
+      return { container: mainView.parentElement, before: mainView };
+    }
     return null;
+  }
+
+  function applyDynamicWaveGrid(container) {
+    if (!container || container.dataset.scwGridMeasured === "1") return;
+    const hadClass = container.classList.contains(GRID_CLASS);
+    if (hadClass) container.classList.remove(GRID_CLASS);
+    try {
+      const cs = getComputedStyle(container);
+      const rawAreas = cs.gridTemplateAreas || "";
+      const rows = [];
+      let m;
+      const rowRe = /"([^"]+)"/g;
+      while ((m = rowRe.exec(rawAreas)) !== null) {
+        const tokens = m[1].trim().split(/\s+/).filter(Boolean);
+        if (tokens.length > 0) rows.push(tokens);
+      }
+      const mainRow = rows.find((r) => r.includes("main-view"));
+      if (mainRow && !mainRow.includes("wave-sidebar")) {
+        const mainIdx = mainRow.indexOf("main-view");
+        const updatedRows = rows.map((r) => {
+          const copy = [...r];
+          if (copy.includes("main-view")) {
+            copy.splice(mainIdx, 0, "wave-sidebar");
+          } else if (mainIdx < copy.length) {
+            copy.splice(mainIdx, 0, copy[mainIdx]);
+          } else if (copy.length > 0) {
+            copy.push(copy[copy.length - 1]);
+          }
+          return `"${copy.join(" ")}"`;
+        });
+        container.style.setProperty("--scw-grid-areas", updatedRows.join(" "));
+
+        const colTokens = (cs.gridTemplateColumns || "").trim().split(/\s+/).filter(Boolean);
+        if (colTokens.length === mainRow.length) {
+          const updatedCols = [...colTokens];
+          updatedCols.splice(mainIdx, 0, "auto");
+          container.style.setProperty("--scw-grid-cols", updatedCols.join(" "));
+        }
+      }
+      container.dataset.scwGridMeasured = "1";
+    } catch (_) {
+    } finally {
+      if (hadClass) container.classList.add(GRID_CLASS);
+    }
   }
 
   function syncWaveSidebarMount() {
@@ -2153,7 +2535,14 @@
     if (!anchor?.container) return;
 
     injectStyles();
+    applyDynamicWaveGrid(anchor.container);
     anchor.container.classList.add(GRID_CLASS);
+
+    if (mountObserver && mountObserverTarget !== anchor.container) {
+      mountObserver.disconnect();
+      mountObserverTarget = anchor.container;
+      mountObserver.observe(anchor.container, { childList: true, subtree: false });
+    }
 
     const existing = document.getElementById(HERO_ID);
     if (existing && existing.parentElement === anchor.container) {
@@ -2192,7 +2581,14 @@
         scheduleMountCheck();
       }
     });
-    mountObserver.observe(document.body, { childList: true, subtree: true });
+    const topContainer = document.querySelector(".Root__top-container");
+    if (topContainer) {
+      mountObserverTarget = topContainer;
+      mountObserver.observe(topContainer, { childList: true, subtree: false });
+    } else {
+      mountObserverTarget = document.body;
+      mountObserver.observe(document.body, { childList: true, subtree: true });
+    }
   }
 
   async function init() {
@@ -2222,7 +2618,7 @@
     });
 
     Spicetify.Player.addEventListener("songchange", onSongChange);
-    Spicetify.Player.addEventListener("onplaypause", renderHeroState);
+    Spicetify.Player.addEventListener("onplaypause", onPlayPause);
 
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {

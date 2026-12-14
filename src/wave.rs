@@ -70,18 +70,25 @@ impl WaveState {
             if !VALID_CHARACTERS.contains(&val) {
                 return Err(format!("Invalid wave character: {val}"));
             }
-            self.character = val.to_string();
         }
         if let Some(val) = language {
             if !VALID_LANGUAGES.contains(&val) {
                 return Err(format!("Invalid wave language: {val}"));
             }
-            self.language = val.to_string();
         }
         if let Some(val) = mood {
             if !VALID_MOODS.contains(&val) {
                 return Err(format!("Invalid wave mood: {val}"));
             }
+        }
+
+        if let Some(val) = character {
+            self.character = val.to_string();
+        }
+        if let Some(val) = language {
+            self.language = val.to_string();
+        }
+        if let Some(val) = mood {
             self.mood = val.to_string();
         }
         Ok(())
@@ -118,76 +125,68 @@ impl WaveState {
         artist: Option<&str>,
         channel: Option<&str>,
     ) -> Result<(), String> {
+        let (artist_liked_delta, artist_disliked_delta, arm_alpha_delta, arm_beta_delta) =
+            match action {
+                "like" => (4, 0, 2.0, 0.0),
+                "replay" => (3, 0, 1.5, 0.0),
+                "completed" => (2, 0, 1.2, 0.0),
+                "played" => (1, 0, 0.6, 0.0),
+                "skip" => (0, 1, 0.0, 0.8),
+                "hard_skip" => (0, 2, 0.0, 1.8),
+                "dislike" => (0, 4, 0.0, 2.5),
+                _ => return Err(format!("Invalid wave feedback action: {action}")),
+            };
+
         self.apply_time_decay();
 
         let uri = track_uri.map(str::trim).filter(|s| !s.is_empty());
-        let artist_key = artist.map(normalize_text).filter(|s| !s.is_empty());
+        let artist_key = artist
+            .and_then(|s| s.split(',').next())
+            .map(normalize_text)
+            .filter(|s| !s.is_empty());
         let channel_key = channel
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
 
-        let (artist_liked_delta, artist_disliked_delta, arm_alpha_delta, arm_beta_delta) =
-            match action {
-                "like" => {
-                    if let Some(u) = uri {
-                        self.disliked_uris.retain(|item| item != u);
-                        self.push_recent_uri(u);
-                    }
-                    (4, 0, 2.0, 0.0)
+        match action {
+            "like" => {
+                if let Some(u) = uri {
+                    self.disliked_uris.retain(|item| item != u);
+                    self.push_recent_uri(u);
                 }
-                "replay" => {
-                    if let Some(u) = uri {
-                        self.push_recent_uri(u);
-                    }
-                    (3, 0, 1.5, 0.0)
-                }
-                "completed" => {
-                    if let Some(u) = uri {
-                        self.push_recent_uri(u);
-                    }
-                    (2, 0, 1.2, 0.0)
-                }
-                "played" => {
-                    if let Some(u) = uri {
-                        self.push_recent_uri(u);
-                    }
-                    (1, 0, 0.6, 0.0)
-                }
-                "skip" => {
-                    if let Some(u) = uri {
-                        self.push_recent_uri(u);
-                    }
-                    (0, 1, 0.0, 0.8)
-                }
-                "hard_skip" => {
-                    if let Some(u) = uri {
-                        self.push_recent_uri(u);
-                    }
-                    (0, 2, 0.0, 1.8)
-                }
-                "dislike" => {
-                    if let Some(u) = uri {
-                        if !self.disliked_uris.iter().any(|item| item == u) {
-                            self.disliked_uris.push(u.to_string());
-                            if self.disliked_uris.len() > DISLIKED_URIS_CAP {
-                                let excess = self.disliked_uris.len() - DISLIKED_URIS_CAP;
-                                self.disliked_uris.drain(..excess);
-                            }
+            }
+            "dislike" => {
+                if let Some(u) = uri {
+                    if !self.disliked_uris.iter().any(|item| item == u) {
+                        self.disliked_uris.push(u.to_string());
+                        if self.disliked_uris.len() > DISLIKED_URIS_CAP {
+                            let excess = self.disliked_uris.len() - DISLIKED_URIS_CAP;
+                            self.disliked_uris.drain(..excess);
                         }
-                        self.push_recent_uri(u);
                     }
-                    (0, 4, 0.0, 2.5)
+                    self.push_recent_uri(u);
                 }
-                _ => return Err(format!("Invalid wave feedback action: {action}")),
-            };
+            }
+            _ => {
+                if let Some(u) = uri {
+                    self.push_recent_uri(u);
+                }
+            }
+        }
 
         if let Some(key) = artist_key {
             if artist_liked_delta > 0 {
                 bump_weight(&mut self.liked_artists, &key, artist_liked_delta);
+                if action == "like" {
+                    reduce_weight(&mut self.disliked_artists, &key, 2);
+                }
             }
             if artist_disliked_delta > 0 {
                 bump_weight(&mut self.disliked_artists, &key, artist_disliked_delta);
+                if action == "dislike" {
+                    reduce_weight(&mut self.liked_artists, &key, 2);
+                }
             }
         }
 
@@ -235,6 +234,17 @@ fn decay_artist_map(map: &mut HashMap<String, i32>, factor: f64) {
 fn bump_weight(map: &mut HashMap<String, i32>, key: &str, delta: i32) {
     let entry = map.entry(key.to_string()).or_insert(0);
     *entry = (*entry + delta).clamp(0, 100);
+}
+
+fn reduce_weight(map: &mut HashMap<String, i32>, key: &str, delta: i32) {
+    if let Some(entry) = map.get_mut(key) {
+        let next = *entry - delta;
+        if next <= 0 {
+            map.remove(key);
+        } else {
+            *entry = next;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -346,5 +356,31 @@ mod tests {
         // Same day should not decay again.
         assert!(!state.apply_time_decay_for_day("2026-12-13"));
         assert_eq!(state.liked_artists.get("artist x"), Some(&18));
+    }
+
+    #[test]
+    fn wave_feedback_uses_primary_artist_attenuates_opposite_and_validates_atomically() {
+        let mut state = WaveState::default();
+        assert!(state
+            .apply_settings(Some("familiar"), None, Some("bad_mood"))
+            .is_err());
+        assert_eq!(state.character, "mix");
+
+        assert!(state
+            .record_feedback("invalid_action", Some("spotify:track:1"), Some("Artist A"), None)
+            .is_err());
+        assert!(state.last_decay_day.is_none());
+
+        state
+            .record_feedback("dislike", Some("spotify:track:1"), Some("Artist A, Artist B"), None)
+            .expect("dislike");
+        assert_eq!(state.disliked_artists.get("artist a"), Some(&4));
+        assert!(!state.disliked_artists.contains_key("artist a artist b"));
+
+        state
+            .record_feedback("like", Some("spotify:track:1"), Some("Artist A, Artist C"), None)
+            .expect("like");
+        assert_eq!(state.disliked_artists.get("artist a"), Some(&2));
+        assert_eq!(state.liked_artists.get("artist a"), Some(&4));
     }
 }

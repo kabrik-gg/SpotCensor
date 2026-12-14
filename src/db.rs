@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{self, Read};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::{Host, Url};
 
 use crate::config::{load_json_or_default, save_json_atomic, AppPaths, Logger};
 use crate::error::SpotCensorError;
@@ -462,20 +464,81 @@ pub fn parse_list_v2(json_str: &str) -> Result<ParsedListV2, SpotCensorError> {
     })
 }
 
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || o[0] == 0
+        || o[0] >= 240
+        || is_cgnat)
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ipv4(v4);
+            }
+            if !v6.is_loopback() && !v6.is_unspecified() {
+                if let Some(v4) = v6.to_ipv4() {
+                    return is_public_ipv4(v4);
+                }
+            }
+            let s = v6.segments();
+            let is_ula = (s[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (s[0] & 0xffc0) == 0xfec0;
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_site_local)
+        }
+    }
+}
+
+struct PublicIpResolver;
+
+impl ureq::Resolver for PublicIpResolver {
+    fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
+        let addrs: Vec<SocketAddr> = netloc
+            .to_socket_addrs()?
+            .filter(|a| is_public_ip(a.ip()))
+            .collect();
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "blocked non-public target address",
+            ));
+        }
+        Ok(addrs)
+    }
+}
+
+fn is_all_numeric_ipv4_shorthand(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    !labels.is_empty()
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && (label.bytes().all(|b| b.is_ascii_digit())
+                    || label
+                        .strip_prefix("0x")
+                        .or_else(|| label.strip_prefix("0X"))
+                        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())))
+        })
+}
+
 /// Extracts a normalized lowercase hostname from an HTTP/HTTPS URL.
 pub fn extract_host(url: &str) -> Option<String> {
-    let (_, after_scheme) = url.split_once("://")?;
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    let host = host_port
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let parsed = Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
         None
     } else {
@@ -486,50 +549,130 @@ pub fn extract_host(url: &str) -> Option<String> {
 /// Returns true only for public `http://` or `https://` URLs (blocks local/private/metadata SSRF).
 pub fn is_safe_public_http_url(url: &str) -> bool {
     let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
     let Some((scheme, after_scheme)) = trimmed.split_once("://") else {
         return false;
     };
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return false;
     }
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("").trim();
-    if host_port.starts_with('[') {
+    let raw_authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if raw_authority.contains('\\') {
         return false;
     }
 
-    let Some(host) = extract_host(trimmed) else {
+    let Ok(parsed) = Url::parse(trimmed) else {
         return false;
     };
-    if host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-        || !host.contains('.')
-    {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
 
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        let o = ip.octets();
-        let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
-        if ip.is_loopback()
-            || ip.is_private()
-            || ip.is_link_local()
-            || ip.is_unspecified()
-            || ip.is_broadcast()
-            || ip.is_multicast()
-            || o[0] == 0
-            || is_cgnat
-        {
-            return false;
+    match parsed.host() {
+        Some(Host::Ipv4(ip)) => is_public_ipv4(ip),
+        Some(Host::Ipv6(ip)) => is_public_ip(IpAddr::V6(ip)),
+        Some(Host::Domain(dom)) => {
+            let d = dom.trim_end_matches('.').to_ascii_lowercase();
+            if d.is_empty()
+                || !d.contains('.')
+                || d == "localhost"
+                || d.ends_with(".localhost")
+                || d.ends_with(".local")
+                || d.ends_with(".internal")
+                || d.ends_with(".home.arpa")
+                || is_all_numeric_ipv4_shorthand(&d)
+            {
+                return false;
+            }
+            if let Ok(ip) = d.parse::<Ipv4Addr>() {
+                return is_public_ipv4(ip);
+            }
+            true
         }
+        None => false,
+    }
+}
+
+/// Strips query, fragment, and userinfo from URLs before logging or returning error strings.
+pub fn sanitize_url_for_log(raw_url: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(raw_url.trim()) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        parsed.into()
+    } else {
+        raw_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("<invalid-url>")
+            .chars()
+            .take(120)
+            .collect()
+    }
+}
+
+/// Converts a `ureq::Error` into `SpotCensorError::Http` without leaking query secrets.
+pub fn sanitize_ureq_error(url: &str, err: ureq::Error) -> SpotCensorError {
+    let clean = sanitize_url_for_log(url);
+    match err {
+        ureq::Error::Status(code, _) => SpotCensorError::Http(format!("{clean}: status code {code}")),
+        ureq::Error::Transport(t) => SpotCensorError::Http(format!("{clean}: {:?}", t.kind())),
+    }
+}
+
+/// Executes an HTTP GET validating every redirect target against `is_safe_public_http_url`.
+pub fn safe_get(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<ureq::Response, SpotCensorError> {
+    const MAX_REDIRECTS: usize = 5;
+    let mut current = url.trim().to_string();
+
+    for _hop in 0..=MAX_REDIRECTS {
+        if !is_safe_public_http_url(&current) {
+            return Err(SpotCensorError::Http(format!(
+                "blocked unsafe URL: {}",
+                sanitize_url_for_log(&current)
+            )));
+        }
+
+        let mut req = agent.get(&current);
+        for &(k, v) in headers {
+            req = req.set(k, v);
+        }
+
+        let resp = req.call().map_err(|e| sanitize_ureq_error(&current, e))?;
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = resp.header("Location") else {
+                return Err(SpotCensorError::Http(format!(
+                    "{}: redirect {status} missing Location",
+                    sanitize_url_for_log(&current)
+                )));
+            };
+            let base = Url::parse(&current)
+                .map_err(|e| SpotCensorError::Http(format!("invalid redirect base: {e}")))?;
+            let next = base
+                .join(loc.trim())
+                .map_err(|e| SpotCensorError::Http(format!("invalid redirect Location: {e}")))?;
+            current = next.into();
+            continue;
+        }
+
+        return Ok(resp);
     }
 
-    true
+    Err(SpotCensorError::Http(format!(
+        "{}: too many redirects",
+        sanitize_url_for_log(&current)
+    )))
 }
 
 const JSDELIVR_MIRROR_HOSTS: &[&str] = &[
@@ -646,10 +789,10 @@ pub fn parse_github_tree_source(url: &str, html: &str) -> Result<ParsedListV2, S
         if bytes.len().saturating_sub(digit_end) < 4 {
             continue;
         }
-        let ext_slice = &html[digit_end..digit_end + 4];
-        let ext_lower = if ext_slice.eq_ignore_ascii_case(".mp3") {
+        let ext_bytes = &bytes[digit_end..digit_end + 4];
+        let ext_lower = if ext_bytes.eq_ignore_ascii_case(b".mp3") {
             "mp3"
-        } else if ext_slice.eq_ignore_ascii_case(".m4a") {
+        } else if ext_bytes.eq_ignore_ascii_case(b".m4a") {
             "m4a"
         } else {
             continue;
@@ -695,6 +838,79 @@ pub fn parse_github_tree_source(url: &str, html: &str) -> Result<ParsedListV2, S
         embedded_meta: HashMap::new(),
         lyrics_urls: HashMap::new(),
     })
+}
+
+/// Parses GitHub Git Trees API JSON (`https://api.github.com/repos/<owner>/<repo>/git/trees/<branch>?recursive=1`)
+/// for numeric audio filenames under `<dir_path>/` preserving original filename casing.
+pub fn parse_github_tree_api(url: &str, json_str: &str) -> Result<(ParsedListV2, bool), SpotCensorError> {
+    let Some((owner, repo, branch, dir_path)) = parse_github_tree_url(url) else {
+        return Err(SpotCensorError::Http("invalid GitHub tree URL".to_string()));
+    };
+    let val: Value = serde_json::from_str(json_str)?;
+    let truncated = val.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    let Some(tree) = val.get("tree").and_then(Value::as_array) else {
+        return Err(SpotCensorError::Http("GitHub tree API missing tree array".to_string()));
+    };
+
+    let prefix = format!("{dir_path}/");
+    let mut seen = HashSet::new();
+    let mut audio = Vec::new();
+
+    for item in tree {
+        if item.get("type").and_then(Value::as_str) != Some("blob") {
+            continue;
+        }
+        let Some(path) = item.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(file_name) = path.strip_prefix(&prefix) else {
+            continue;
+        };
+        if file_name.contains('/') {
+            continue;
+        }
+        let Some((stem, ext)) = file_name.rsplit_once('.') else {
+            continue;
+        };
+        if stem.is_empty()
+            || stem.len() > 15
+            || !stem.bytes().all(|b| b.is_ascii_digit())
+            || (!ext.eq_ignore_ascii_case("mp3") && !ext.eq_ignore_ascii_case("m4a"))
+        {
+            continue;
+        }
+        if !seen.insert(stem.to_string()) {
+            continue;
+        }
+        let audio_url = format!(
+            "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{dir_path}/{file_name}"
+        );
+        if !is_safe_public_http_url(&audio_url) {
+            continue;
+        }
+        audio.push(ParsedAudioEntry {
+            ym_id: stem.to_string(),
+            audio_url,
+            fallback_urls: Vec::new(),
+            version: None,
+            duration_ms: None,
+        });
+    }
+
+    if audio.is_empty() {
+        return Err(SpotCensorError::Http(
+            "no audio tracks found in GitHub tree API".to_string(),
+        ));
+    }
+
+    Ok((
+        ParsedListV2 {
+            audio,
+            embedded_meta: HashMap::new(),
+            lyrics_urls: HashMap::new(),
+        },
+        truncated,
+    ))
 }
 
 fn parse_source_for_url(url: &str, body: &str) -> Result<ParsedListV2, SpotCensorError> {
@@ -770,7 +986,9 @@ pub fn build_http_agent_with_timeouts(
         .timeout_connect(Duration::from_secs(connect_timeout_secs))
         .timeout_read(Duration::from_secs(read_timeout_secs))
         .timeout_write(Duration::from_secs(10))
-        .user_agent("SpotCensor/1.0")
+        .redirects(0)
+        .resolver(PublicIpResolver)
+        .user_agent(concat!("SpotCensor/", env!("CARGO_PKG_VERSION")))
         .tls_connector(Arc::new(tls))
         .build())
 }
@@ -872,11 +1090,8 @@ fn probe_host_latencies(lists: &[ParsedListV2], logger: &Logger) -> HashMap<Stri
                 let url = url.as_str();
                 scope.spawn(move || {
                     let started = std::time::Instant::now();
-                    let resp = agent
-                        .get(url)
-                        .set("Range", &format!("bytes=0-{}", PROBE_BYTES - 1))
-                        .call()
-                        .ok()?;
+                    let range_hdr = format!("bytes=0-{}", PROBE_BYTES - 1);
+                    let resp = safe_get(agent, url, &[("Range", &range_hdr)]).ok()?;
                     let mut buf = Vec::with_capacity(PROBE_BYTES);
                     resp.into_reader()
                         .take(PROBE_BYTES as u64)
@@ -885,9 +1100,7 @@ fn probe_host_latencies(lists: &[ParsedListV2], logger: &Logger) -> HashMap<Stri
                     if buf.len() < 1024 {
                         return None;
                     }
-                    let valid_mp3 = buf.starts_with(b"ID3")
-                        || (buf.len() >= 2 && buf[0] == 0xFF && (buf[1] & 0xE0) == 0xE0);
-                    if !valid_mp3 {
+                    if crate::downloader::detect_audio_format(&buf).is_err() {
                         return None;
                     }
                     let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
@@ -1002,6 +1215,18 @@ pub fn merge_parsed_lists_with_latency(
 }
 
 /// Synchronizes `list_v2.json` sources and resolves missing metadata via Yandex Music API.
+struct SyncStatusGuard<'a> {
+    status: &'a Arc<RwLock<SyncStatus>>,
+}
+
+impl Drop for SyncStatusGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.status.write() {
+            st.syncing = false;
+        }
+    }
+}
+
 pub fn sync_database(
     paths: &AppPaths,
     extra_urls: &[String],
@@ -1018,6 +1243,7 @@ pub fn sync_database(
         st.syncing = true;
         st.last_error = None;
     }
+    let _guard = SyncStatusGuard { status };
 
     let res = sync_database_inner(paths, extra_urls, index, status, sync_cache, force, logger);
 
@@ -1075,24 +1301,62 @@ fn sync_database_inner(
     let mut last_fetch_err: Option<SpotCensorError> = None;
 
     for (idx, url) in urls.iter().enumerate() {
-        let mut req = agent.get(url);
+        let mut req_headers: Vec<(&str, &str)> = Vec::new();
         if !force {
             if let (Some(etag), Some(_)) = (prev_etags.get(url), prev_parsed.get(url)) {
-                req = req.set("If-None-Match", etag);
+                req_headers.push(("If-None-Match", etag.as_str()));
             }
         }
 
-        match req.call() {
-            Ok(resp) if resp.status() == 304 => {
-                if let Some(cached_one) = prev_parsed.get(url).cloned() {
-                    if let Some(etag) = prev_etags.get(url) {
-                        new_etags.insert(url.clone(), etag.clone());
-                    }
-                    new_parsed.insert(url.clone(), cached_one.clone());
-                    parsed_lists.push(cached_one);
+        if let Some((owner, repo, branch, _)) = parse_github_tree_url(url) {
+            let api_url = format!(
+                "https://api.github.com/repos/{owner}/{repo}/git/trees/{branch}?recursive=1"
+            );
+            let mut api_headers = vec![("Accept", "application/vnd.github+json")];
+            if !force {
+                if let (Some(etag), Some(_)) = (prev_etags.get(url), prev_parsed.get(url)) {
+                    api_headers.push(("If-None-Match", etag.as_str()));
                 }
             }
-            Err(ureq::Error::Status(304, _)) => {
+            if let Ok(resp) = safe_get(&agent, &api_url, &api_headers) {
+                if resp.status() == 304 {
+                    if let Some(cached_one) = prev_parsed.get(url).cloned() {
+                        if let Some(etag) = prev_etags.get(url) {
+                            new_etags.insert(url.clone(), etag.clone());
+                        }
+                        new_parsed.insert(url.clone(), cached_one.clone());
+                        parsed_lists.push(cached_one);
+                        continue;
+                    }
+                } else {
+                    let api_etag = resp
+                        .header("ETag")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let Ok(body) = resp.into_string() {
+                        if let Ok((parsed_one, false)) = parse_github_tree_api(url, &body) {
+                            logger.info(&format!(
+                                "Source #{} ({}) loaded via GitHub API: {} tracks",
+                                idx + 1,
+                                url,
+                                parsed_one.audio.len()
+                            ));
+                            if let Some(tag) = api_etag {
+                                new_etags.insert(url.clone(), tag);
+                            }
+                            new_parsed.insert(url.clone(), parsed_one.clone());
+                            any_changed = true;
+                            parsed_lists.push(parsed_one);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        match safe_get(&agent, url, &req_headers) {
+            Ok(resp) if resp.status() == 304 => {
                 if let Some(cached_one) = prev_parsed.get(url).cloned() {
                     if let Some(etag) = prev_etags.get(url) {
                         new_etags.insert(url.clone(), etag.clone());
@@ -1617,6 +1881,53 @@ mod tests {
         assert_eq!(
             parsed.audio[1].audio_url,
             "https://raw.githubusercontent.com/Mag1c3R/Yandex-Music-UnCensored-Tracks/main/tracks/148490042.m4a"
+        );
+    }
+
+    #[test]
+    fn ssrf_url_validation_blocks_bypasses_and_sanitizes_errors() {
+        assert!(is_safe_public_http_url("https://raw.githubusercontent.com/a/b/main/c.json"));
+        assert!(!is_safe_public_http_url("http://127.0.0.1\\@example.com/"));
+        assert!(!is_safe_public_http_url("http://localhost./api"));
+        assert!(!is_safe_public_http_url("http://127.1/api"));
+        assert!(!is_safe_public_http_url("http://0177.0.0.1/api"));
+        assert!(!is_safe_public_http_url("http://0x7f.0.0.1/api"));
+        assert!(!is_safe_public_http_url("http://[::1]/api"));
+        assert!(!is_safe_public_http_url("http://[::ffff:127.0.0.1]/api"));
+        assert!(!is_safe_public_http_url("https://user:pass@example.com/"));
+
+        assert_eq!(
+            sanitize_url_for_log("https://api-v2.soundcloud.com/search?client_id=SECRET&q=a"),
+            "https://api-v2.soundcloud.com/search"
+        );
+    }
+
+    #[test]
+    fn github_tree_parser_does_not_panic_on_non_ascii_after_digits() {
+        let url = "https://github.com/Mag1c3R/Yandex-Music-UnCensored-Tracks/tree/main/tracks";
+        let html = "tracks/12345.Прив tracks/67890.mp3";
+        let parsed = parse_github_tree_source(url, html).expect("parses valid entry");
+        assert_eq!(parsed.audio.len(), 1);
+        assert_eq!(parsed.audio[0].ym_id, "67890");
+    }
+
+    #[test]
+    fn github_tree_api_preserves_case_and_surfaces_truncated() {
+        let url = "https://github.com/Mag1c3R/Yandex-Music-UnCensored-Tracks/tree/main/tracks";
+        let json = r#"{
+            "truncated": true,
+            "tree": [
+                {"path": "tracks/12345.M4A", "type": "blob"},
+                {"path": "tracks/sub/999.mp3", "type": "blob"},
+                {"path": "other/555.mp3", "type": "blob"}
+            ]
+        }"#;
+        let (parsed, truncated) = parse_github_tree_api(url, json).expect("api parses");
+        assert!(truncated);
+        assert_eq!(parsed.audio.len(), 1);
+        assert_eq!(
+            parsed.audio[0].audio_url,
+            "https://raw.githubusercontent.com/Mag1c3R/Yandex-Music-UnCensored-Tracks/main/tracks/12345.M4A"
         );
     }
 }

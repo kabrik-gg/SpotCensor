@@ -24,17 +24,31 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable-x86_64-pc-windows-gnu
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
       - name: Run tests
         run: cargo test --locked
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Check Spicetify JS syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          node --check extension/spotcensor.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check extension/spotcensor-wave.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -43,9 +57,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          New-Item -ItemType Directory -Force -Path dist, stage/extension | Out-Null
           Copy-Item target/release/SpotCensor.exe dist/SpotCensor.exe
-          Copy-Item target/release/SpotCensor.exe, extension/spotcensor.js, extension/spotcensor-wave.js, README.md, CHANGELOG.md stage/
+          Copy-Item target/release/SpotCensor.exe, README.md, CHANGELOG.md stage/
+          Copy-Item extension/spotcensor.js, extension/spotcensor-wave.js stage/extension/
           Compress-Archive -Path stage/* -DestinationPath dist/SpotCensor-windows-x64.zip -Force
           $sums = foreach ($f in @("SpotCensor.exe", "SpotCensor-windows-x64.zip")) {
             $h = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash
@@ -71,6 +86,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Download workflow artifacts
         uses: actions/download-artifact@v4
@@ -83,10 +99,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $ErrorActionPreference = "Stop"
           $sortedTags = @(git tag -l "v*" | Where-Object { $_ -match '^v(\d+)\.(\d+)\.(\d+)$' } | Sort-Object { [version]($_ -replace '^v', '') })
           if ($env:GITHUB_REF -like 'refs/tags/v*') {
             $tag = $env:GITHUB_REF_NAME
-            $prevTag = $sortedTags | Where-Object { $_ -ne $tag } | Select-Object -Last 1
+            $prevTag = $sortedTags | Where-Object { [version]($_ -replace '^v', '') -lt [version]($tag -replace '^v', '') } | Select-Object -Last 1
           } else {
             $prevTag = $sortedTags | Select-Object -Last 1
             $cargoVer = $null

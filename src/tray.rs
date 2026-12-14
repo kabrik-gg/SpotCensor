@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::fs;
 use std::mem::{size_of, zeroed};
@@ -5,12 +6,13 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
@@ -21,12 +23,13 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, ICONINFO,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP,
-    WM_NCDESTROY, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
+    TranslateMessage, GWLP_USERDATA, HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::state::AppState;
@@ -37,6 +40,9 @@ const TIMER_REFRESH_ID: usize = 1;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "SpotCensor";
+
+static REPAIR_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 const CMD_STATUS_HEADER: usize = 1000;
 const CMD_TOGGLE_ENABLED: usize = 1001;
@@ -56,8 +62,8 @@ struct TrayContext {
     state: Arc<AppState>,
     icon_active: HICON,
     icon_paused: HICON,
-    last_enabled: bool,
-    last_tooltip: String,
+    last_enabled: Cell<bool>,
+    last_tooltip: RefCell<String>,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -139,14 +145,12 @@ fn build_tray_icon(active: bool) -> HICON {
     }
 }
 
+fn current_exe_pathbuf() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
 fn current_exe_path() -> Option<String> {
-    let mut buf = vec![0u16; 1024];
-    // SAFETY: `buf` is a writable buffer of `buf.len()` wide chars.
-    let len = unsafe { GetModuleFileNameW(null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
-    if len == 0 {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&buf[..len as usize]))
+    current_exe_pathbuf().map(|p| p.to_string_lossy().into_owned())
 }
 
 fn is_autostart_enabled() -> bool {
@@ -308,8 +312,42 @@ fn is_spicetify_patch_missing() -> bool {
     spotify_exe.exists() && !patched_ext.exists()
 }
 
+fn find_spicetify_exe(local_app: &std::path::Path, app_data: &std::path::Path) -> Option<PathBuf> {
+    let local_exe = local_app.join("spicetify").join("spicetify.exe");
+    if local_exe.is_file() {
+        return Some(local_exe);
+    }
+    let roaming_exe = app_data.join("spicetify").join("spicetify.exe");
+    if roaming_exe.is_file() {
+        return Some(roaming_exe);
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("spicetify.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn repair_spicetify_patch(state: Arc<AppState>, hwnd_raw: isize) {
+    if REPAIR_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        state.logger.info("Spicetify repair is already running.");
+        return;
+    }
     thread::spawn(move || {
+        struct RepairGuard;
+        impl Drop for RepairGuard {
+            fn drop(&mut self) {
+                REPAIR_IN_FLIGHT.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = RepairGuard;
         let ok = run_spicetify_repair(&state);
         // SAFETY: `hwnd_raw` is our tray message window handle; `PostMessageW` is thread-safe.
         unsafe {
@@ -328,37 +366,68 @@ fn run_spicetify_repair(state: &AppState) -> bool {
         return false;
     };
 
-    if let Some(exe_path) = current_exe_path() {
-        if let Some(app_dir) = PathBuf::from(exe_path).parent() {
+    if let Some(exe_path) = current_exe_pathbuf() {
+        if let Some(app_dir) = exe_path.parent() {
             let ext_dir = app_data.join("spicetify").join("Extensions");
-            let _ = fs::create_dir_all(&ext_dir);
+            if let Err(err) = fs::create_dir_all(&ext_dir) {
+                state
+                    .logger
+                    .warn(&format!("Failed to create Spicetify Extensions dir: {err}"));
+            }
             for ext_name in ["spotcensor.js", "spotcensor-wave.js"] {
                 let ext_src = app_dir.join("extension").join(ext_name);
                 if ext_src.exists() {
-                    let _ = fs::copy(&ext_src, ext_dir.join(ext_name));
+                    if let Err(err) = fs::copy(&ext_src, ext_dir.join(ext_name)) {
+                        state
+                            .logger
+                            .warn(&format!("Failed to copy {ext_name} to Extensions: {err}"));
+                    }
                 }
             }
         }
     }
 
-    let spicetify_exe = local_app.join("spicetify").join("spicetify.exe");
-    if !spicetify_exe.exists() {
+    let Some(spicetify_exe) = find_spicetify_exe(&local_app, &app_data) else {
         state
             .logger
             .error("Spicetify repair failed: spicetify.exe not found.");
         return false;
-    }
+    };
 
-    state.logger.info("Running spicetify -n apply...");
     for ext_name in ["spotcensor.js", "spotcensor-wave.js"] {
-        let _ = Command::new(&spicetify_exe)
+        match Command::new(&spicetify_exe)
             .args(["config", "extensions", ext_name])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output()
+        {
+            Ok(out) if !out.status.success() => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                state.logger.warn(&format!(
+                    "spicetify config extensions {ext_name} exited {}: {}",
+                    out.status,
+                    err.trim()
+                ));
+            }
+            Err(err) => {
+                state.logger.warn(&format!(
+                    "Failed to run spicetify config extensions {ext_name}: {err}"
+                ));
+            }
+            _ => {}
+        }
     }
 
+    let xpui_spa = app_data.join("Spotify").join("Apps").join("xpui.spa");
+    let apply_args: &[&str] = if xpui_spa.is_file() {
+        state.logger.info("Running spicetify -n backup apply...");
+        &["-n", "backup", "apply"]
+    } else {
+        state.logger.info("Running spicetify -n apply...");
+        &["-n", "apply"]
+    };
+
     match Command::new(&spicetify_exe)
-        .args(["-n", "apply"])
+        .args(apply_args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
@@ -367,10 +436,15 @@ fn run_spicetify_repair(state: &AppState) -> bool {
             true
         }
         Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr);
-            state
-                .logger
-                .error(&format!("spicetify -n apply failed ({}): {}", out.status, err.trim()));
+            let stdout_s = String::from_utf8_lossy(&out.stdout);
+            let stderr_s = String::from_utf8_lossy(&out.stderr);
+            state.logger.error(&format!(
+                "spicetify {} failed ({}): stdout=[{}] stderr=[{}]",
+                apply_args.join(" "),
+                out.status,
+                stdout_s.trim(),
+                stderr_s.trim()
+            ));
             false
         }
         Err(err) => {
@@ -392,13 +466,16 @@ fn format_cache_limit_label(max_mb: u64) -> String {
     }
 }
 
-fn refresh_tray(hwnd: HWND, ctx: &mut TrayContext, force: bool) {
+fn refresh_tray(hwnd: HWND, ctx: &TrayContext, force: bool) {
     let (enabled, _, tooltip) = build_status_text(&ctx.state);
-    if !force && enabled == ctx.last_enabled && tooltip == ctx.last_tooltip {
+    let unchanged = !force
+        && enabled == ctx.last_enabled.get()
+        && *ctx.last_tooltip.borrow() == tooltip;
+    if unchanged {
         return;
     }
-    ctx.last_enabled = enabled;
-    ctx.last_tooltip = tooltip.clone();
+    ctx.last_enabled.set(enabled);
+    *ctx.last_tooltip.borrow_mut() = tooltip.clone();
     let icon = if enabled {
         ctx.icon_active
     } else {
@@ -407,13 +484,13 @@ fn refresh_tray(hwnd: HWND, ctx: &mut TrayContext, force: bool) {
     notify_icon(hwnd, NIM_MODIFY, icon, &tooltip);
 }
 
-fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
-    let (enabled, header, _) = build_status_text(&ctx.state);
+fn show_context_menu(hwnd: HWND, state: &AppState) {
+    let (enabled, header, _) = build_status_text(state);
     let autostart = is_autostart_enabled();
-    let tag_suffix = ctx.state.is_tag_suffix();
-    let quiet_mode = ctx.state.is_quiet_mode();
-    let max_cache_mb = ctx.state.max_cache_mb();
-    let (cached_count, cached_bytes) = ctx.state.downloader.cache_stats();
+    let tag_suffix = state.is_tag_suffix();
+    let quiet_mode = state.is_quiet_mode();
+    let max_cache_mb = state.max_cache_mb();
+    let (cached_count, cached_bytes) = state.downloader.cache_stats();
     let cached_mb = (cached_bytes as f64) / (1024.0 * 1024.0);
 
     // SAFETY: Win32 popup menu creation, cursor query, and modal menu tracking.
@@ -486,11 +563,24 @@ fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
             hwnd,
             null(),
         );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
     }
 }
 
 unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tray_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or(0)
+}
+
+unsafe fn tray_wnd_proc_inner(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -503,20 +593,26 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_TRAY_CALLBACK => {
             let ev = (lparam & 0xFFFF) as u32;
             if (ev == WM_RBUTTONUP || ev == WM_LBUTTONUP) && !ptr.is_null() {
-                // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
-                let ctx = unsafe { &*ptr };
-                show_context_menu(hwnd, ctx);
+                // Clone `Arc<AppState>` and drop `&TrayContext` before `TrackPopupMenu` runs its nested loop.
+                let state = {
+                    // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
+                    let ctx = unsafe { &*ptr };
+                    Arc::clone(&ctx.state)
+                };
+                show_context_menu(hwnd, &state);
             }
             0
         }
         WM_PATCH_DONE => {
             if !ptr.is_null() {
-                // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
-                let ctx = unsafe { &*ptr };
-                let icon = if ctx.last_enabled {
-                    ctx.icon_active
-                } else {
-                    ctx.icon_paused
+                let icon = {
+                    // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
+                    let ctx = unsafe { &*ptr };
+                    if ctx.last_enabled.get() {
+                        ctx.icon_active
+                    } else {
+                        ctx.icon_paused
+                    }
                 };
                 if wparam != 0 {
                     show_balloon(
@@ -541,47 +637,54 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_TIMER => {
             if wparam == TIMER_REFRESH_ID && !ptr.is_null() {
                 // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
-                let ctx = unsafe { &mut *ptr };
+                let ctx = unsafe { &*ptr };
                 refresh_tray(hwnd, ctx, false);
             }
             0
         }
         WM_COMMAND => {
             if !ptr.is_null() {
-                // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
-                let ctx = unsafe { &mut *ptr };
+                let state = {
+                    // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
+                    let ctx = unsafe { &*ptr };
+                    Arc::clone(&ctx.state)
+                };
                 let cmd = wparam & 0xFFFF;
                 match cmd {
                     CMD_TOGGLE_ENABLED => {
-                        ctx.state.toggle_enabled();
+                        state.toggle_enabled();
+                        // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
+                        let ctx = unsafe { &*ptr };
                         refresh_tray(hwnd, ctx, true);
                     }
                     CMD_TOGGLE_TAG_SUFFIX => {
-                        ctx.state.toggle_tag_suffix();
+                        state.toggle_tag_suffix();
                     }
                     CMD_TOGGLE_QUIET_MODE => {
-                        ctx.state.toggle_quiet_mode();
+                        state.toggle_quiet_mode();
                     }
                     CMD_CYCLE_CACHE_LIMIT => {
-                        ctx.state.cycle_max_cache_mb();
+                        state.cycle_max_cache_mb();
                     }
                     CMD_SYNC_NOW => {
-                        ctx.state.trigger_force_sync();
+                        state.trigger_force_sync();
+                        // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
+                        let ctx = unsafe { &*ptr };
                         refresh_tray(hwnd, ctx, true);
                     }
                     CMD_REPAIR_PATCH => {
-                        repair_spicetify_patch(Arc::clone(&ctx.state), hwnd as isize);
+                        repair_spicetify_patch(state, hwnd as isize);
                     }
                     CMD_OPEN_TRACKS => {
-                        let path = ctx.state.paths.tracks_dir.to_string_lossy().into_owned();
+                        let path = state.paths.tracks_dir.to_string_lossy().into_owned();
                         shell_open("explore", &path);
                     }
                     CMD_OPEN_CUSTOM => {
-                        let path = ctx.state.paths.custom_dir.to_string_lossy().into_owned();
+                        let path = state.paths.custom_dir.to_string_lossy().into_owned();
                         shell_open("explore", &path);
                     }
                     CMD_OPEN_LOG => {
-                        let path = ctx.state.paths.log_path.to_string_lossy().into_owned();
+                        let path = state.paths.log_path.to_string_lossy().into_owned();
                         shell_open("open", &path);
                     }
                     CMD_TOGGLE_AUTOSTART => {
@@ -589,12 +692,12 @@ unsafe extern "system" fn tray_wnd_proc(
                         set_autostart(next);
                     }
                     CMD_CLEAR_CACHE => {
-                        let _ = ctx.state.downloader.clear_cache(&ctx.state.logger);
+                        let _ = state.downloader.clear_cache(&state.logger);
                     }
                     CMD_EXIT => {
-                        // SAFETY: `hwnd` is our message window.
+                        // SAFETY: `DestroyWindow` triggers `WM_DESTROY` (removing tray icon) and `WM_NCDESTROY`.
                         unsafe {
-                            PostQuitMessage(0);
+                            DestroyWindow(hwnd);
                         }
                     }
                     _ => {}
@@ -635,6 +738,21 @@ unsafe extern "system" fn tray_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => {
+            let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+            if tb_msg != 0 && msg == tb_msg && !ptr.is_null() {
+                let (icon, tooltip) = {
+                    // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
+                    let ctx = unsafe { &*ptr };
+                    let icon = if ctx.last_enabled.get() {
+                        ctx.icon_active
+                    } else {
+                        ctx.icon_paused
+                    };
+                    (icon, ctx.last_tooltip.borrow().clone())
+                };
+                notify_icon(hwnd, NIM_ADD, icon, &tooltip);
+                return 0;
+            }
             // SAFETY: forwards unhandled window messages to default Win32 handler.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -701,8 +819,8 @@ pub fn run_tray_loop(state: Arc<AppState>) -> anyhow::Result<()> {
         state,
         icon_active,
         icon_paused,
-        last_enabled: enabled,
-        last_tooltip: tooltip.clone(),
+        last_enabled: Cell::new(enabled),
+        last_tooltip: RefCell::new(tooltip.clone()),
     });
     let ctx_ptr = Box::into_raw(ctx);
 
@@ -710,6 +828,11 @@ pub fn run_tray_loop(state: Arc<AppState>) -> anyhow::Result<()> {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
     }
+
+    let tb_name = to_wide("TaskbarCreated");
+    // SAFETY: `tb_name` is a nul-terminated UTF-16 string.
+    let tb_msg = unsafe { RegisterWindowMessageW(tb_name.as_ptr()) };
+    TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Relaxed);
 
     let initial_icon = if enabled { icon_active } else { icon_paused };
     notify_icon(hwnd, NIM_ADD, initial_icon, &tooltip);

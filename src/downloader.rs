@@ -78,6 +78,8 @@ impl Drop for ForegroundGuard<'_> {
 const HOST_PENALTY_TTL: Duration = Duration::from_secs(10 * 60);
 const INVALID_TRACK_TTL: Duration = Duration::from_secs(5 * 60);
 const HEDGE_DELAY: Duration = Duration::from_millis(1800);
+const MAX_ATTEMPT_DURATION_FG: Duration = Duration::from_secs(20);
+const MAX_ATTEMPT_DURATION_BG: Duration = Duration::from_secs(25);
 
 type MirrorPayload = (Vec<u8>, AudioFormat);
 type MirrorAttemptMsg = (usize, String, Result<MirrorPayload, SpotCensorError>);
@@ -93,6 +95,7 @@ struct DownloadCtx {
     agent: ureq::Agent,
     cancel: Option<Arc<AtomicBool>>,
     yield_counter: Option<Arc<AtomicUsize>>,
+    deadline: Option<Instant>,
 }
 
 impl DownloadCtx {
@@ -100,6 +103,22 @@ impl DownloadCtx {
         self.cancel
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    fn check_deadline(&self) -> Result<(), SpotCensorError> {
+        if let Some(deadline) = self.deadline {
+            if Instant::now() >= deadline {
+                return Err(SpotCensorError::Http(
+                    "mirror attempt timed out".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn remaining_budget(&self) -> Option<Duration> {
+        self.deadline
+            .map(|d| d.saturating_duration_since(Instant::now()))
     }
 
     fn yield_to_foreground(&self) -> Result<(), SpotCensorError> {
@@ -111,6 +130,7 @@ impl DownloadCtx {
             if self.is_cancelled() {
                 return Err(SpotCensorError::Http("download cancelled".to_string()));
             }
+            self.check_deadline()?;
             std::thread::sleep(Duration::from_millis(50));
             waited_ms += 50;
         }
@@ -123,6 +143,7 @@ pub struct Downloader {
     paths: AppPaths,
     manifest: Mutex<HashMap<String, ManifestEntry>>,
     inflight_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    prune_lock: Mutex<()>,
     host_health: Mutex<HashMap<String, HostPenalty>>,
     failed_invalid: Mutex<HashMap<String, Instant>>,
     agent: ureq::Agent,
@@ -138,6 +159,7 @@ impl Downloader {
             paths,
             manifest: Mutex::new(manifest),
             inflight_locks: Mutex::new(HashMap::new()),
+            prune_lock: Mutex::new(()),
             host_health: Mutex::new(HashMap::new()),
             failed_invalid: Mutex::new(HashMap::new()),
             agent,
@@ -264,17 +286,13 @@ impl Downloader {
         Some(result)
     }
 
-    /// Returns `(count, total_bytes)` of `.mp3` files currently in `tracks_dir`.
+    /// Returns `(count, total_bytes)` of cached `.mp3`/`.m4a` files currently in `tracks_dir`.
     pub fn cache_stats(&self) -> (usize, u64) {
         let mut count = 0usize;
         let mut total_bytes = 0u64;
         for entry in fs::read_dir(&self.paths.tracks_dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
-            {
+            if is_audio_file(&path) {
                 if let Ok(meta) = entry.metadata() {
                     if meta.is_file() {
                         count += 1;
@@ -286,35 +304,33 @@ impl Downloader {
         (count, total_bytes)
     }
 
-    /// Evicts oldest-used `.mp3` files if total cache size exceeds `max_cache_mb` (0 = unlimited).
+    /// Evicts oldest-used `.mp3`/`.m4a` files if total cache size exceeds `max_cache_mb` (0 = unlimited).
     pub fn enforce_cache_limit(&self, max_cache_mb: u64, logger: &Logger) -> usize {
         if max_cache_mb == 0 {
             return 0;
         }
+        let Ok(_prune_guard) = self.prune_lock.lock() else {
+            return 0;
+        };
         let limit_bytes = max_cache_mb.saturating_mul(1024 * 1024);
         let now = now_unix_secs();
 
-        let last_used_by_file: HashMap<String, i64> = self
+        let manifest_by_file: HashMap<String, (String, i64)> = self
             .manifest
             .lock()
             .map(|guard| {
                 guard
-                    .values()
-                    .filter(|m| m.last_used_at > 0)
-                    .map(|m| (m.file_name.clone(), m.last_used_at))
+                    .iter()
+                    .map(|(ym_id, m)| (m.file_name.clone(), (ym_id.clone(), m.last_used_at)))
                     .collect()
             })
             .unwrap_or_default();
 
         let mut total_bytes = 0u64;
-        let mut entries: Vec<(String, std::path::PathBuf, u64, i64)> = Vec::new();
+        let mut entries: Vec<(String, std::path::PathBuf, u64, i64, Option<String>)> = Vec::new();
         for dir_entry in fs::read_dir(&self.paths.tracks_dir).into_iter().flatten().flatten() {
             let path = dir_entry.path();
-            if !path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("mp3"))
-            {
+            if !is_audio_file(&path) {
                 continue;
             }
             let Ok(meta) = dir_entry.metadata() else {
@@ -326,32 +342,56 @@ impl Downloader {
             let len = meta.len();
             total_bytes = total_bytes.saturating_add(len);
             let file_name = dir_entry.file_name().to_string_lossy().into_owned();
-            let last_used = last_used_by_file
-                .get(&file_name)
-                .copied()
-                .unwrap_or_else(|| {
+            let (ym_id_opt, last_used) = match manifest_by_file.get(&file_name) {
+                Some((id, ts)) if *ts > 0 => (Some(id.clone()), *ts),
+                Some((id, _)) => (
+                    Some(id.clone()),
                     meta.modified()
                         .ok()
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs() as i64)
-                });
-            entries.push((file_name, path, len, last_used));
+                        .map_or(0, |d| d.as_secs() as i64),
+                ),
+                None => (
+                    None,
+                    meta.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs() as i64),
+                ),
+            };
+            entries.push((file_name, path, len, last_used, ym_id_opt));
         }
 
         if total_bytes <= limit_bytes {
             return 0;
         }
 
-        entries.sort_by_key(|(_, _, _, ts)| *ts);
+        entries.sort_by_key(|(_, _, _, ts, _)| *ts);
 
         let mut removed_files = Vec::new();
-        for (file_name, path, len, ts) in entries {
+        for (file_name, path, len, ts, ym_id_opt) in entries {
             if total_bytes <= limit_bytes {
                 break;
             }
             if now - ts < 120 {
                 continue;
             }
+            // Skip files whose track is currently being downloaded or staged.
+            let maybe_lock = ym_id_opt.as_ref().and_then(|ym_id| {
+                self.inflight_locks
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(ym_id).cloned())
+            });
+            let _track_guard = if let Some(ref lock) = maybe_lock {
+                match lock.try_lock() {
+                    Ok(g) => Some(g),
+                    Err(_) => continue,
+                }
+            } else {
+                None
+            };
+
             if fs::remove_file(&path).is_ok() {
                 total_bytes = total_bytes.saturating_sub(len);
                 removed_files.push(file_name);
@@ -375,17 +415,31 @@ impl Downloader {
         removed_files.len()
     }
 
-    /// Deletes all cached MP3 files and clears `downloaded.json`.
+    /// Deletes all cached audio files (`.mp3`, `.m4a`, `.tmp`), staging `.tmp` files, and clears `downloaded.json`.
     pub fn clear_cache(&self, logger: &Logger) -> Result<usize, SpotCensorError> {
+        let _prune_guard = self.prune_lock.lock();
         let mut removed = 0usize;
         for entry in fs::read_dir(&self.paths.tracks_dir)?.flatten() {
             let path = entry.path();
-            let is_mp3_or_tmp = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("mp3") || e.eq_ignore_ascii_case("tmp"));
-            if is_mp3_or_tmp && fs::remove_file(&path).is_ok() {
+            let is_cached_or_tmp = is_audio_file(&path)
+                || path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tmp"));
+            if is_cached_or_tmp && fs::remove_file(&path).is_ok() {
                 removed += 1;
+            }
+        }
+        if let Ok(rd) = fs::read_dir(&self.paths.staging_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
+                {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
         if let Ok(mut guard) = self.manifest.lock() {
@@ -401,6 +455,9 @@ impl Downloader {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
+        if map.len() > 256 {
+            map.retain(|k, v| k == ym_id || Arc::strong_count(v) > 1);
+        }
         Arc::clone(
             map.entry(ym_id.to_string())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
@@ -519,6 +576,7 @@ impl Downloader {
                         agent: self.agent.clone(),
                         cancel: Some(cancel_flag),
                         yield_counter: None,
+                        deadline: Some(Instant::now() + MAX_ATTEMPT_DURATION_FG),
                     };
                     std::thread::spawn(move || {
                         let res = download_bytes_fast_ctx(&ctx, &url, 64 * 1024 * 1024);
@@ -557,8 +615,17 @@ impl Downloader {
                             2usize
                         };
 
+                        let hedge_deadline = Instant::now() + MAX_ATTEMPT_DURATION_FG;
                         for _ in 0..expected_replies {
-                            if let Ok((idx, url, res)) = rx.recv() {
+                            let rem = hedge_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                cancel.store(true, Ordering::Relaxed);
+                                last_err = Some(SpotCensorError::Http(
+                                    "hedged download timed out".to_string(),
+                                ));
+                                break;
+                            }
+                            if let Ok((idx, url, res)) = rx.recv_timeout(rem) {
                                 match res {
                                     Ok((bytes, fmt)) => {
                                         cancel.store(true, Ordering::Relaxed);
@@ -578,6 +645,12 @@ impl Downloader {
                                         ));
                                     }
                                 }
+                            } else {
+                                cancel.store(true, Ordering::Relaxed);
+                                last_err = Some(SpotCensorError::Http(
+                                    "hedged download timed out".to_string(),
+                                ));
+                                break;
                             }
                         }
                     }
@@ -586,14 +659,10 @@ impl Downloader {
             }
 
             if downloaded.is_none() {
-                let seq_ctx = DownloadCtx {
-                    agent: self.agent.clone(),
-                    cancel: None,
-                    yield_counter: if is_foreground {
-                        None
-                    } else {
-                        Some(Arc::clone(&self.active_foreground))
-                    },
+                let attempt_budget = if is_foreground {
+                    MAX_ATTEMPT_DURATION_FG
+                } else {
+                    MAX_ATTEMPT_DURATION_BG
                 };
 
                 for (idx, url) in ordered.iter().enumerate() {
@@ -604,6 +673,16 @@ impl Downloader {
                     if blob_key.as_ref().is_some_and(|k| invalid_blobs.contains(k)) {
                         continue;
                     }
+                    let seq_ctx = DownloadCtx {
+                        agent: self.agent.clone(),
+                        cancel: None,
+                        yield_counter: if is_foreground {
+                            None
+                        } else {
+                            Some(Arc::clone(&self.active_foreground))
+                        },
+                        deadline: Some(Instant::now() + attempt_budget),
+                    };
                     match download_bytes_fast_ctx(&seq_ctx, url, 64 * 1024 * 1024) {
                         Ok((bytes, fmt)) => {
                             self.record_url_success(url);
@@ -638,6 +717,12 @@ impl Downloader {
                 }
             };
 
+            let bytes = if fmt == AudioFormat::M4a {
+                crate::mp4_remux::normalize_m4a_bytes(bytes)?
+            } else {
+                bytes
+            };
+
             let host_label = crate::db::extract_host(&winner_url)
                 .unwrap_or_else(|| "mirror".to_string());
             logger.info(&format!(
@@ -670,6 +755,14 @@ impl Downloader {
                     AudioFormat::Mp3
                 }
             });
+            if fmt == AudioFormat::M4a {
+                if let Ok(existing_bytes) = fs::read(&tmp) {
+                    if crate::mp4_remux::is_fragmented_mp4(&existing_bytes) {
+                        let normalized = crate::mp4_remux::normalize_m4a_bytes(existing_bytes)?;
+                        fs::write(&tmp, &normalized)?;
+                    }
+                }
+            }
             (name, fmt, tmp)
         };
 
@@ -686,7 +779,7 @@ impl Downloader {
         }
 
         let final_path = self.paths.tracks_dir.join(&file_name);
-        replace_file(&tmp_path, &final_path)?;
+        crate::config::replace_file_atomic(&tmp_path, &final_path)?;
 
         let stale_ext = match fmt {
             AudioFormat::Mp3 => AudioFormat::M4a.extension(),
@@ -843,10 +936,17 @@ impl Downloader {
         logger: &Logger,
     ) -> Result<PreparedTrack, SpotCensorError> {
         validate_decoded_payload(fmt, bytes)?;
-        let file_name = format!("sc_{}.{}", sanitize_id(ym_id), fmt.extension());
+        let normalized_m4a = if fmt == AudioFormat::M4a && crate::mp4_remux::is_fragmented_mp4(bytes) {
+            Some(crate::mp4_remux::normalize_m4a_bytes(bytes.to_vec())?)
+        } else {
+            None
+        };
+        let payload: &[u8] = normalized_m4a.as_deref().unwrap_or(bytes);
+        let safe_stem = sanitize_id(ym_id);
+        let file_name = format!("sc_{safe_stem}.{}", fmt.extension());
         let final_path = self.paths.tracks_dir.join(&file_name);
-        let tmp_path = self.paths.staging_dir.join(format!("{file_name}.tmp"));
-        fs::write(&tmp_path, bytes)?;
+        let tmp_path = crate::config::unique_tmp_path(&self.paths.staging_dir, &file_name);
+        fs::write(&tmp_path, payload)?;
 
         if let Err(err) = write_audio_tags(
             &tmp_path,
@@ -860,7 +960,18 @@ impl Downloader {
             return Err(err);
         }
 
-        replace_file(&tmp_path, &final_path)?;
+        if let Err(err) = crate::config::replace_file_atomic(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        // Remove stale opposite-extension file so Spotify does not index duplicate local files.
+        let opposite_ext = if fmt == AudioFormat::M4a { "mp3" } else { "m4a" };
+        let stale_path = self
+            .paths
+            .tracks_dir
+            .join(format!("sc_{safe_stem}.{opposite_ext}"));
+        let _ = fs::remove_file(&stale_path);
 
         if let Ok(mut guard) = self.manifest.lock() {
             guard.insert(
@@ -1016,14 +1127,11 @@ fn download_bytes_fast_ctx(
     if ctx.is_cancelled() {
         return Err(SpotCensorError::Http("download cancelled".to_string()));
     }
+    ctx.check_deadline()?;
     ctx.yield_to_foreground()?;
 
-    let resp = ctx
-        .agent
-        .get(url)
-        .set("Range", &format!("bytes=0-{}", FIRST_CHUNK - 1))
-        .call()
-        .map_err(|e| SpotCensorError::Http(e.to_string()))?;
+    let first_range = format!("bytes=0-{}", FIRST_CHUNK - 1);
+    let resp = crate::db::safe_get(&ctx.agent, url, &[("Range", &first_range)])?;
 
     match resp.status() {
         200 => read_validated_stream(resp.into_reader(), max_bytes, ctx),
@@ -1080,16 +1188,12 @@ fn download_bytes_fast_ctx(
                     .iter()
                     .map(|&(s, e)| {
                         scope.spawn(move || -> Option<Vec<u8>> {
-                            if ctx.is_cancelled() {
+                            if ctx.is_cancelled() || ctx.check_deadline().is_err() {
                                 return None;
                             }
                             let expected = (e - s + 1) as usize;
-                            let r = ctx
-                                .agent
-                                .get(url)
-                                .set("Range", &format!("bytes={s}-{e}"))
-                                .call()
-                                .ok()?;
+                            let range_val = format!("bytes={s}-{e}");
+                            let r = crate::db::safe_get(&ctx.agent, url, &[("Range", &range_val)]).ok()?;
                             if r.status() != 206 {
                                 return None;
                             }
@@ -1113,7 +1217,16 @@ fn download_bytes_fast_ctx(
             if ctx.is_cancelled() {
                 return Err(SpotCensorError::Http("download cancelled".to_string()));
             }
+            ctx.check_deadline()?;
             if parts.iter().any(Option::is_none) {
+                if ctx
+                    .remaining_budget()
+                    .is_some_and(|rem| rem < Duration::from_secs(10))
+                {
+                    return Err(SpotCensorError::Http(
+                        "ranged download stalled on mirror".to_string(),
+                    ));
+                }
                 return download_bytes_ctx(ctx, url, max_bytes);
             }
 
@@ -1140,12 +1253,9 @@ fn download_bytes_ctx(
     if ctx.is_cancelled() {
         return Err(SpotCensorError::Http("download cancelled".to_string()));
     }
+    ctx.check_deadline()?;
     ctx.yield_to_foreground()?;
-    let resp = ctx
-        .agent
-        .get(url)
-        .call()
-        .map_err(|e| SpotCensorError::Http(e.to_string()))?;
+    let resp = crate::db::safe_get(&ctx.agent, url, &[])?;
     read_validated_stream(resp.into_reader(), max_bytes, ctx)
 }
 
@@ -1160,6 +1270,7 @@ fn read_chunked_into<R: Read>(
         if ctx.is_cancelled() {
             return Err(SpotCensorError::Http("download cancelled".to_string()));
         }
+        ctx.check_deadline()?;
         ctx.yield_to_foreground()?;
         let max_read = ((limit + 1).saturating_sub(buf.len())).min(chunk.len());
         if max_read == 0 {
@@ -1190,6 +1301,7 @@ fn read_validated_stream<R: Read>(
         if ctx.is_cancelled() {
             return Err(SpotCensorError::Http("download cancelled".to_string()));
         }
+        ctx.check_deadline()?;
         let n = reader.read(&mut prefix[prefix_len..])?;
         if n == 0 {
             break;
@@ -1222,8 +1334,51 @@ fn now_unix_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3") || ext.eq_ignore_ascii_case("m4a"))
+}
+
 pub fn is_safe_file_name(name: &str) -> bool {
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains(':')
+        || name.chars().any(char::is_control)
+        || name.ends_with('.')
+        || name.ends_with(' ')
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
         return false;
     }
     let mut comps = Path::new(name).components();
@@ -1355,18 +1510,6 @@ fn write_id3_v23(
     }
 
     tag.write_to_path(path, Version::Id3v23)?;
-    Ok(())
-}
-
-fn replace_file(tmp: &Path, dst: &Path) -> Result<(), SpotCensorError> {
-    if let Err(err) = fs::rename(tmp, dst) {
-        if dst.exists() {
-            let _ = fs::remove_file(dst);
-            fs::rename(tmp, dst)?;
-        } else {
-            return Err(SpotCensorError::Io(err));
-        }
-    }
     Ok(())
 }
 
@@ -1586,5 +1729,39 @@ mod tests {
 
         record_host_success(&mut map, "slow.example");
         assert!(!is_host_penalized(&mut map, "slow.example", t0));
+    }
+
+    #[test]
+    fn is_safe_file_name_blocks_ads_and_dos_device_names() {
+        assert!(is_safe_file_name("track_123.m4a"));
+        assert!(!is_safe_file_name("CON.mp3"));
+        assert!(!is_safe_file_name("nul"));
+        assert!(!is_safe_file_name("a:stream.mp3"));
+        assert!(!is_safe_file_name("bad."));
+        assert!(!is_safe_file_name("../x.mp3"));
+    }
+
+    #[test]
+    fn cache_stats_and_clear_cache_include_m4a_and_staging_tmp() {
+        let dir = std::env::temp_dir().join(format!("spotcensor_dl_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_base_dir(dir.clone()).expect("paths");
+        let dl = Downloader::new(paths.clone()).expect("downloader");
+        let logger = Logger::new(paths.log_path.clone());
+
+        fs::write(paths.tracks_dir.join("sc_1.mp3"), b"12345").expect("write mp3");
+        fs::write(paths.tracks_dir.join("sc_2.m4a"), b"1234567").expect("write m4a");
+        fs::write(paths.staging_dir.join("stale.tmp"), b"99").expect("write staging tmp");
+
+        let (count, bytes) = dl.cache_stats();
+        assert_eq!(count, 2);
+        assert_eq!(bytes, 12);
+
+        let removed = dl.clear_cache(&logger).expect("clear");
+        assert_eq!(removed, 2);
+        assert_eq!(dl.cache_stats(), (0, 0));
+        assert!(!paths.staging_dir.join("stale.tmp").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

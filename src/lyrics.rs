@@ -54,6 +54,15 @@ fn non_empty_text(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn has_token_overlap(a: &str, b: &str) -> bool {
+    let ta: Vec<&str> = a.split_whitespace().collect();
+    let tb: Vec<&str> = b.split_whitespace().collect();
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    ta.windows(tb.len()).any(|w| w == tb.as_slice()) || tb.windows(ta.len()).any(|w| w == ta.as_slice())
+}
+
 fn pick_best_lrclib_record<'a>(
     records: &'a [LrclibRecord],
     title: &str,
@@ -61,6 +70,9 @@ fn pick_best_lrclib_record<'a>(
     duration_ms: Option<u64>,
 ) -> Option<&'a LrclibRecord> {
     let norm_title = normalize_text(title);
+    if norm_title.is_empty() {
+        return None;
+    }
     let norm_artists: Vec<String> = artists
         .iter()
         .map(|a| normalize_text(a))
@@ -78,7 +90,31 @@ fn pick_best_lrclib_record<'a>(
             continue;
         }
 
-        let mut score: i64 = if has_synced { 1000 } else { 0 };
+        let norm_rec_title = normalize_text(&rec.track_name);
+        let title_score = if norm_rec_title == norm_title {
+            300
+        } else if norm_rec_title.chars().count() >= 3
+            && norm_title.chars().count() >= 3
+            && has_token_overlap(&norm_rec_title, &norm_title)
+        {
+            120
+        } else {
+            continue;
+        };
+
+        let norm_rec_artist = normalize_text(&rec.artist_name);
+        let artist_matched = !norm_rec_artist.is_empty()
+            && norm_artists
+                .iter()
+                .any(|a| norm_rec_artist == *a || has_token_overlap(&norm_rec_artist, a));
+        if !norm_artists.is_empty() && !artist_matched {
+            continue;
+        }
+
+        let mut score: i64 = title_score + if artist_matched { 250 } else { 0 };
+        if has_synced {
+            score += 100;
+        }
 
         if let (Some(dur_ms), Some(rec_dur)) = (duration_ms, rec.duration) {
             let diff_sec = ((dur_ms as f64 / 1000.0) - rec_dur).abs();
@@ -86,24 +122,6 @@ fn pick_best_lrclib_record<'a>(
                 continue;
             }
             score += (150.0 - diff_sec * 10.0) as i64;
-        }
-
-        let norm_rec_title = normalize_text(&rec.track_name);
-        if !norm_title.is_empty() && !norm_rec_title.is_empty() {
-            if norm_rec_title == norm_title {
-                score += 300;
-            } else if norm_rec_title.contains(&norm_title) || norm_title.contains(&norm_rec_title) {
-                score += 120;
-            }
-        }
-
-        let norm_rec_artist = normalize_text(&rec.artist_name);
-        if !norm_rec_artist.is_empty()
-            && norm_artists
-                .iter()
-                .any(|a| norm_rec_artist == *a || norm_rec_artist.contains(a) || a.contains(&norm_rec_artist))
-        {
-            score += 250;
         }
 
         if best.is_none_or(|(best_score, _)| score > best_score) {
@@ -115,21 +133,7 @@ fn pick_best_lrclib_record<'a>(
 }
 
 fn write_lrc_atomic(staging_dir: &Path, final_path: &Path, text: &str) -> Result<(), SpotCensorError> {
-    let file_name = final_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("lyrics.lrc");
-    let tmp_path = staging_dir.join(format!("{file_name}.tmp"));
-    fs::write(&tmp_path, text.as_bytes())?;
-    if let Err(err) = fs::rename(&tmp_path, final_path) {
-        if final_path.exists() {
-            let _ = fs::remove_file(final_path);
-            fs::rename(&tmp_path, final_path)?;
-        } else {
-            return Err(SpotCensorError::Io(err));
-        }
-    }
-    Ok(())
+    crate::config::write_bytes_atomic(staging_dir, final_path, text.as_bytes())
 }
 
 /// Fetches, caches, and parses uncensored `.lrc` lyrics files.
@@ -226,11 +230,12 @@ impl LyricsProvider {
         let mut chosen_text: Option<String> = None;
         if let Some(body) = self.fetch_lrclib_text(&get_url) {
             if let Ok(rec) = serde_json::from_str::<LrclibRecord>(&body) {
-                if !rec.instrumental {
-                    chosen_text = non_empty_text(rec.synced_lyrics.as_deref())
-                        .or_else(|| non_empty_text(rec.plain_lyrics.as_deref()))
-                        .map(str::to_string);
+                if rec.instrumental {
+                    return None;
                 }
+                chosen_text = non_empty_text(rec.synced_lyrics.as_deref())
+                    .or_else(|| non_empty_text(rec.plain_lyrics.as_deref()))
+                    .map(str::to_string);
             }
         }
 
@@ -276,12 +281,12 @@ impl LyricsProvider {
     }
 
     fn fetch_lrclib_text(&self, url: &str) -> Option<String> {
-        let resp = self
-            .agent
-            .get(url)
-            .set("x-user-agent", "SpotCensor/1.0")
-            .call()
-            .ok()?;
+        let resp = crate::db::safe_get(
+            &self.agent,
+            url,
+            &[("x-user-agent", concat!("SpotCensor/", env!("CARGO_PKG_VERSION")))],
+        )
+        .ok()?;
         if resp.status() != 200 {
             return None;
         }
@@ -297,12 +302,8 @@ impl LyricsProvider {
         if !crate::db::is_safe_public_http_url(url) {
             return Err(SpotCensorError::Http("blocked unsafe lyrics URL".to_string()));
         }
-        logger.info(&format!("Downloading lyrics from {url}"));
-        let text = self
-            .agent
-            .get(url)
-            .call()
-            .map_err(|e| SpotCensorError::Http(e.to_string()))?
+        logger.info(&format!("Downloading lyrics from {}", crate::db::sanitize_url_for_log(url)));
+        let text = crate::db::safe_get(&self.agent, url, &[])?
             .into_string()
             .map_err(|e| SpotCensorError::Http(e.to_string()))?;
 
@@ -382,6 +383,22 @@ fn parse_timestamp_ms(stamp: &str) -> Option<u64> {
         return None;
     }
 
+    // Handle `[mm:ss:cc]` colon-separated centiseconds before `[hh:mm:ss]`.
+    if parts.len() == 3
+        && !parts[2].contains('.')
+        && parts[2].len() == 2
+        && parts[2].bytes().all(|b| b.is_ascii_digit())
+    {
+        let minutes = parts[0].parse::<u64>().ok()?;
+        let sec = parts[1].parse::<u64>().ok()?;
+        let ms = parts[2].parse::<u64>().ok()?.checked_mul(10)?;
+        return minutes
+            .checked_mul(60)?
+            .checked_add(sec)?
+            .checked_mul(1000)?
+            .checked_add(ms);
+    }
+
     let (hours, minutes, sec_str) = if parts.len() == 3 {
         (
             parts[0].parse::<u64>().ok()?,
@@ -395,10 +412,13 @@ fn parse_timestamp_ms(stamp: &str) -> Option<u64> {
     let (sec, ms) = if let Some((s_part, frac_part)) = sec_str.split_once(['.', ':']) {
         let s = s_part.parse::<u64>().ok()?;
         let frac = frac_part.trim();
+        if !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let millis = match frac.len() {
             0 => 0,
-            1 => frac.parse::<u64>().ok()? * 100,
-            2 => frac.parse::<u64>().ok()? * 10,
+            1 => frac.parse::<u64>().ok()?.checked_mul(100)?,
+            2 => frac.parse::<u64>().ok()?.checked_mul(10)?,
             _ => frac[..3].parse::<u64>().ok()?,
         };
         (s, millis)
@@ -406,13 +426,19 @@ fn parse_timestamp_ms(stamp: &str) -> Option<u64> {
         (sec_str.parse::<u64>().ok()?, 0)
     };
 
-    Some((hours * 3600 + minutes * 60 + sec) * 1000 + ms)
+    hours
+        .checked_mul(3600)?
+        .checked_add(minutes.checked_mul(60)?)?
+        .checked_add(sec)?
+        .checked_mul(1000)?
+        .checked_add(ms)
 }
 
 /// Parses an LRC document into sorted timestamped `LyricLine`s and plain text.
 pub fn parse_lrc(lrc: &str) -> (Vec<LyricLine>, String) {
     let mut lines = Vec::new();
     let mut fallback_plain = Vec::new();
+    let mut offset_ms: i64 = 0;
 
     for raw in lrc.lines() {
         let trimmed = raw.trim();
@@ -434,13 +460,15 @@ pub fn parse_lrc(lrc: &str) -> (Vec<LyricLine>, String) {
                 stamps.push(ms);
                 rest = rest[close_idx + 1..].trim_start();
             } else {
-                if inside.contains(':')
-                    && inside
-                        .split(':')
-                        .next()
-                        .is_some_and(|tag| tag.chars().all(|c| c.is_ascii_alphabetic()))
-                {
-                    is_meta_tag = true;
+                if let Some((tag, val)) = inside.split_once(':') {
+                    if tag.trim().eq_ignore_ascii_case("offset") {
+                        if let Ok(parsed_off) = val.trim().parse::<i64>() {
+                            offset_ms = parsed_off;
+                        }
+                        is_meta_tag = true;
+                    } else if tag.chars().all(|c| c.is_ascii_alphabetic()) {
+                        is_meta_tag = true;
+                    }
                 }
                 break;
             }
@@ -458,8 +486,11 @@ pub fn parse_lrc(lrc: &str) -> (Vec<LyricLine>, String) {
 
         let words = if text.is_empty() { "♪" } else { text };
         for ms in stamps {
+            let shifted = (i64::try_from(ms).unwrap_or(i64::MAX))
+                .saturating_sub(offset_ms)
+                .max(0) as u64;
             lines.push(LyricLine {
-                start_time_ms: ms,
+                start_time_ms: shifted,
                 words: words.to_string(),
             });
         }
@@ -562,5 +593,46 @@ mod tests {
             picked.synced_lyrics.as_deref(),
             Some("[00:10.00] synced line")
         );
+    }
+
+    #[test]
+    fn parse_timestamp_ms_rejects_non_ascii_and_overflow() {
+        assert_eq!(parse_timestamp_ms("00:12.текст"), None);
+        assert_eq!(parse_timestamp_ms("99999999999999999:00.00"), None);
+        assert_eq!(parse_timestamp_ms("01:02.34"), Some(62_340));
+        assert_eq!(parse_timestamp_ms("01:23:45"), Some(83_450));
+    }
+
+    #[test]
+    fn pick_best_lrclib_prefers_exact_plain_over_unrelated_synced_and_applies_offset() {
+        let records = vec![
+            LrclibRecord {
+                track_name: "Wrong Song".to_string(),
+                artist_name: "Other Artist".to_string(),
+                duration: Some(135.0),
+                instrumental: false,
+                synced_lyrics: Some("[00:10.00] wrong".to_string()),
+                plain_lyrics: None,
+            },
+            LrclibRecord {
+                track_name: "Trap Luv".to_string(),
+                artist_name: "Big Baby Tape".to_string(),
+                duration: Some(135.0),
+                instrumental: false,
+                synced_lyrics: None,
+                plain_lyrics: Some("exact plain".to_string()),
+            },
+        ];
+        let picked = pick_best_lrclib_record(
+            &records,
+            "Trap Luv",
+            &["Big Baby Tape".to_string()],
+            Some(135_000),
+        )
+        .expect("exact plain match picked");
+        assert_eq!(picked.plain_lyrics.as_deref(), Some("exact plain"));
+
+        let (lines, _) = parse_lrc("[offset:+500]\n[00:10.00] line");
+        assert_eq!(lines[0].start_time_ms, 9_500);
     }
 }

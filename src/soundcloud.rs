@@ -1,13 +1,14 @@
 use std::io::Read;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use url::Url;
 
 use crate::config::Logger;
-use crate::db::{build_http_agent_with_timeouts, is_safe_public_http_url};
+use crate::db::{build_http_agent_with_timeouts, is_safe_public_http_url, safe_get};
 use crate::downloader::{detect_audio_format, validate_decoded_payload, AudioFormat};
 use crate::error::SpotCensorError;
 use crate::normalize::normalize_text;
@@ -142,11 +143,7 @@ impl SoundCloudClient {
             }
         }
 
-        let html = self
-            .agent
-            .get(SOUNDCLOUD_HOME_URL)
-            .call()
-            .map_err(|e| SpotCensorError::Http(format!("soundcloud home fetch failed: {e}")))?
+        let html = safe_get(&self.agent, SOUNDCLOUD_HOME_URL, &[])?
             .into_string()
             .map_err(|e| SpotCensorError::Http(e.to_string()))?;
 
@@ -157,7 +154,7 @@ impl SoundCloudClient {
             if !is_safe_public_http_url(&script_url) {
                 continue;
             }
-            let Ok(resp) = self.agent.get(&script_url).call() else {
+            let Ok(resp) = safe_get(&self.agent, &script_url, &[]) else {
                 continue;
             };
             let Ok(js) = resp.into_string() else {
@@ -198,10 +195,13 @@ impl SoundCloudClient {
             .map(String::as_str)
             .unwrap_or("")
             .trim();
+        let search_title = clean_search_title_for_query(&clean_title);
         let query = if primary_artist.is_empty() {
-            clean_title.clone()
+            search_title
+        } else if search_title.is_empty() {
+            primary_artist.to_string()
         } else {
-            format!("{primary_artist} {clean_title}")
+            format!("{primary_artist} {search_title}")
         };
 
         let mut cid = self.get_client_id(false)?;
@@ -259,11 +259,7 @@ impl SoundCloudClient {
             percent_encode(query),
             percent_encode(client_id)
         );
-        let text = self
-            .agent
-            .get(&url)
-            .call()
-            .map_err(|e| SpotCensorError::Http(format!("soundcloud search failed: {e}")))?
+        let text = safe_get(&self.agent, &url, &[])?
             .into_string()
             .map_err(|e| SpotCensorError::Http(e.to_string()))?;
         Ok(serde_json::from_str(&text)?)
@@ -304,15 +300,11 @@ impl SoundCloudClient {
             let payload = self.fetch_url_bytes(&resolved_url, MAX_AUDIO_BYTES)?;
             (payload, 1usize)
         } else {
-            let m3u8_text = self
-                .agent
-                .get(&resolved_url)
-                .call()
-                .map_err(|e| SpotCensorError::Http(format!("soundcloud m3u8 fetch failed: {e}")))?
+            let m3u8_text = safe_get(&self.agent, &resolved_url, &[])?
                 .into_string()
                 .map_err(|e| SpotCensorError::Http(e.to_string()))?;
 
-            let (init_url, seg_urls) = parse_hls_m3u8(&m3u8_text);
+            let (init_url, seg_urls) = parse_hls_m3u8(&m3u8_text, &resolved_url)?;
             if seg_urls.is_empty() || seg_urls.len() > MAX_HLS_SEGMENTS {
                 return Err(SpotCensorError::InvalidAudio(format!(
                     "unexpected HLS segment count: {}",
@@ -377,11 +369,7 @@ impl SoundCloudClient {
             req_url.push_str(&percent_encode(&matched.track_authorization));
         }
 
-        let text = self
-            .agent
-            .get(&req_url)
-            .call()
-            .map_err(|e| SpotCensorError::Http(format!("soundcloud stream resolve failed: {e}")))?
+        let text = safe_get(&self.agent, &req_url, &[])?
             .into_string()
             .map_err(|e| SpotCensorError::Http(e.to_string()))?;
 
@@ -390,11 +378,7 @@ impl SoundCloudClient {
     }
 
     fn fetch_url_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, SpotCensorError> {
-        let resp = self
-            .agent
-            .get(url)
-            .call()
-            .map_err(|e| SpotCensorError::Http(format!("audio segment fetch failed: {e}")))?;
+        let resp = safe_get(&self.agent, url, &[])?;
 
         let mut reader = resp.into_reader().take((max_bytes + 1) as u64);
         let mut buf = Vec::new();
@@ -413,6 +397,7 @@ impl SoundCloudClient {
         let total_urls = urls.len();
         let next_idx = AtomicUsize::new(0);
         let total_bytes = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
         let slots: Vec<SegmentSlot> = (0..total_urls).map(|_| Mutex::new(None)).collect();
 
         let worker_count = HLS_WORKERS.min(total_urls.max(1));
@@ -420,26 +405,65 @@ impl SoundCloudClient {
             for _ in 0..worker_count {
                 let next_idx = &next_idx;
                 let total_bytes = &total_bytes;
+                let aborted = &aborted;
                 let slots = &slots;
                 scope.spawn(move || loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let idx = next_idx.fetch_add(1, Ordering::SeqCst);
                     if idx >= total_urls {
                         break;
                     }
-                    let res = self.fetch_url_bytes(&urls[idx], MAX_AUDIO_BYTES);
-                    if let Ok(ref chunk) = res {
-                        let new_total = total_bytes.fetch_add(chunk.len(), Ordering::SeqCst) + chunk.len();
-                        if new_total > MAX_AUDIO_BYTES {
+                    let used = total_bytes.load(Ordering::Relaxed);
+                    if used >= MAX_AUDIO_BYTES {
+                        aborted.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let budget = MAX_AUDIO_BYTES.saturating_sub(used).max(1);
+                    let mut res = self.fetch_url_bytes(&urls[idx], budget);
+                    if let Err(ref err) = res {
+                        let retryable = match err {
+                            SpotCensorError::InvalidAudio(_) => false,
+                            SpotCensorError::Http(msg) => {
+                                !msg.contains("status code 403") && !msg.contains("status code 404")
+                            }
+                            _ => true,
+                        };
+                        if retryable && !aborted.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(150));
+                            let budget2 = MAX_AUDIO_BYTES
+                                .saturating_sub(total_bytes.load(Ordering::Relaxed))
+                                .max(1);
+                            res = self.fetch_url_bytes(&urls[idx], budget2);
+                        }
+                    }
+
+                    match res {
+                        Ok(chunk) => {
+                            let new_total =
+                                total_bytes.fetch_add(chunk.len(), Ordering::SeqCst) + chunk.len();
+                            if new_total > MAX_AUDIO_BYTES {
+                                aborted.store(true, Ordering::Relaxed);
+                                if let Ok(mut guard) = slots[idx].lock() {
+                                    *guard = Some(Err(SpotCensorError::InvalidAudio(
+                                        "SoundCloud combined HLS stream exceeded 32 MiB"
+                                            .to_string(),
+                                    )));
+                                }
+                                break;
+                            }
                             if let Ok(mut guard) = slots[idx].lock() {
-                                *guard = Some(Err(SpotCensorError::InvalidAudio(
-                                    "SoundCloud combined HLS stream exceeded 32 MiB".to_string(),
-                                )));
+                                *guard = Some(Ok(chunk));
+                            }
+                        }
+                        Err(err) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            if let Ok(mut guard) = slots[idx].lock() {
+                                *guard = Some(Err(err));
                             }
                             break;
                         }
-                    }
-                    if let Ok(mut guard) = slots[idx].lock() {
-                        *guard = Some(res);
                     }
                 });
             }
@@ -481,25 +505,125 @@ fn percent_encode(input: &str) -> String {
 }
 
 fn strip_censor_tags(title: &str) -> String {
+    const SUFFIXES: &[&str] = &[
+        "(*)",
+        "[spotcensor]",
+        "(clean version)",
+        "(clean)",
+        "[clean]",
+        "(censored version)",
+        "(censored)",
+        "[censored]",
+        "(edited)",
+        "(radio edit)",
+        "- radio edit",
+        "- clean",
+        "- censored",
+    ];
     let mut cur = title.trim().to_string();
     loop {
         let trimmed = cur.trim_end();
-        let next = [
-            "(*)",
-            "[SpotCensor]",
-            "(Clean)",
-            "(clean)",
-            "(Censored)",
-            "(censored)",
-        ]
-        .iter()
-        .find_map(|tag| trimmed.strip_suffix(tag))
-        .map(str::trim_end);
-        match next {
-            Some(stripped) => cur = stripped.to_string(),
+        let lower = trimmed.to_lowercase();
+        let matched_len = SUFFIXES
+            .iter()
+            .find(|&&tag| lower.ends_with(tag))
+            .map(|tag| tag.len());
+        match matched_len {
+            Some(len) => {
+                let cut = trimmed.len() - len;
+                cur = trimmed[..cut].trim_end().to_string();
+            }
             None => return trimmed.to_string(),
         }
     }
+}
+
+fn clean_search_title_for_query(title: &str) -> String {
+    if !title.contains('*') {
+        return title.to_string();
+    }
+    title
+        .split_whitespace()
+        .filter_map(|tok| {
+            let stripped: String = tok.chars().filter(|&c| c != '*').collect();
+            if stripped.trim().is_empty() {
+                None
+            } else {
+                Some(stripped)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn wildcard_word_match(pattern: &str, candidate: &str) -> bool {
+    let mut pat: Vec<char> = Vec::with_capacity(pattern.len());
+    for ch in pattern.chars() {
+        if ch == '*' && pat.last() == Some(&'*') {
+            continue;
+        }
+        pat.push(ch);
+    }
+    if !pat.contains(&'*') || !pat.iter().any(|c| c.is_alphabetic()) {
+        return false;
+    }
+    let cand: Vec<char> = candidate.chars().collect();
+    if cand.len() < pattern.chars().count() {
+        return false;
+    }
+
+    // DP: dp[i][j] = pat[..i] matches cand[..j], where '*' matches 1+ chars.
+    let m = pat.len();
+    let n = cand.len();
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        if pat[i - 1] == '*' {
+            for j in 1..=n {
+                dp[i][j] = dp[i - 1][j - 1] || dp[i][j - 1];
+            }
+        } else {
+            for j in 1..=n {
+                if pat[i - 1] == cand[j - 1] {
+                    dp[i][j] = dp[i - 1][j - 1];
+                }
+            }
+        }
+    }
+    dp[m][n]
+}
+
+pub(crate) fn matches_masked_title(raw_title: &str, norm_sc_title: &str) -> bool {
+    if !raw_title.contains('*') {
+        return false;
+    }
+    let lower = raw_title.to_lowercase().replace('ё', "е");
+    let tokens: Vec<String> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '*')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let sc_words: Vec<&str> = norm_sc_title.split_whitespace().collect();
+    if tokens.is_empty() || sc_words.is_empty() {
+        return false;
+    }
+
+    let mut matched_masked = false;
+    for tok in &tokens {
+        if tok.contains('*') {
+            if !tok.chars().any(|c| c.is_alphabetic()) {
+                continue;
+            }
+            if sc_words.iter().any(|w| wildcard_word_match(tok, w)) {
+                matched_masked = true;
+            } else {
+                return false;
+            }
+        } else if tok.chars().count() >= 2 && !sc_words.contains(&tok.as_str()) {
+            return false;
+        }
+    }
+    matched_masked
 }
 
 fn extract_asset_script_urls(html: &str) -> Vec<String> {
@@ -513,7 +637,8 @@ fn extract_asset_script_urls(html: &str) -> Vec<String> {
             .find(['"', '\'', '<', '>', ' ', '\r', '\n'])
             .unwrap_or(rest.len());
         let candidate = &rest[..end];
-        if candidate.ends_with(".js") && !urls.iter().any(|u| u == candidate) {
+        let path_part = candidate.split(['?', '#']).next().unwrap_or("");
+        if path_part.ends_with(".js") && !urls.iter().any(|u| u == candidate) {
             urls.push(candidate.to_string());
         }
         from = start + prefix.len();
@@ -522,22 +647,53 @@ fn extract_asset_script_urls(html: &str) -> Vec<String> {
 }
 
 fn extract_client_id_from_js(js: &str) -> Option<String> {
-    for pattern in ["client_id:\"", "client_id:'", "client_id="] {
+    for (pattern, expected_quote) in [
+        ("client_id:\"", Some(b'"')),
+        ("client_id:'", Some(b'\'')),
+        ("client_id=", None),
+    ] {
         let mut from = 0usize;
         while let Some(rel) = js[from..].find(pattern) {
             let start = from + rel + pattern.len();
             let rest = &js[start..];
-            let id_len = rest
-                .bytes()
+            let bytes = rest.as_bytes();
+            let id_len = bytes
+                .iter()
                 .take_while(|b| b.is_ascii_alphanumeric())
                 .count();
-            if (20..=40).contains(&id_len) {
+            let next_byte = bytes.get(id_len).copied();
+            let valid_delim = match expected_quote {
+                Some(q) => next_byte == Some(q),
+                None => matches!(next_byte, Some(b'&' | b'"' | b'\'' | b'#')),
+            };
+            if (20..=40).contains(&id_len) && valid_delim {
                 return Some(rest[..id_len].to_string());
             }
             from = start;
         }
     }
     None
+}
+
+fn contains_word_phrase(text: &str, phrase: &str) -> bool {
+    let text_tokens: Vec<String> = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let phrase_tokens: Vec<String> = phrase
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if phrase_tokens.is_empty() || phrase_tokens.len() > text_tokens.len() {
+        return false;
+    }
+    text_tokens
+        .windows(phrase_tokens.len())
+        .any(|w| w == phrase_tokens.as_slice())
 }
 
 /// Returns true if `short` looks like a vowel-stripped/censored form of `long` (e.g., `"скс"` -> `"секс"`).
@@ -614,11 +770,10 @@ fn select_best_candidate(
     duration_ms: Option<u64>,
 ) -> Option<SoundCloudMatch> {
     let norm_title = normalize_text(clean_title);
-    if norm_title.is_empty() {
+    if norm_title.is_empty() && !clean_title.contains('*') {
         return None;
     }
     let norm_artist = normalize_text(primary_artist);
-    let title_lower = clean_title.to_lowercase();
     let target_dur = duration_ms.filter(|&d| d > 0);
 
     let mut best: Option<(i32, SoundCloudMatch)> = None;
@@ -627,7 +782,10 @@ fn select_best_candidate(
         if !item.policy.eq_ignore_ascii_case("ALLOW") {
             continue;
         }
-        if item.duration < 30_000 {
+        let min_dur = target_dur
+            .filter(|&d| d < 30_000)
+            .map_or(30_000, |d| (d / 2).max(3_000));
+        if item.duration < min_dur {
             continue;
         }
         if item.full_duration > 0 && item.duration.saturating_mul(100) < item.full_duration.saturating_mul(80) {
@@ -638,10 +796,9 @@ fn select_best_candidate(
             continue;
         };
 
-        let sc_title_lower = item.title.to_lowercase();
         if NON_ORIGINAL_KEYWORDS
             .iter()
-            .any(|kw| sc_title_lower.contains(kw) && !title_lower.contains(kw))
+            .any(|kw| contains_word_phrase(&item.title, kw) && !contains_word_phrase(clean_title, kw))
         {
             continue;
         }
@@ -674,19 +831,27 @@ fn select_best_candidate(
 
         let clean_sc_title = norm_sc_title
             .strip_prefix(&norm_artist)
+            .filter(|rest| rest.is_empty() || rest.starts_with(' '))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&norm_sc_title);
 
-        if clean_sc_title == norm_title || norm_sc_title == norm_title {
+        if !norm_title.is_empty() && (clean_sc_title == norm_title || norm_sc_title == norm_title) {
             score += 35;
-        } else if title_has_censored_match(&norm_title, clean_sc_title)
-            || title_has_censored_match(&norm_title, &norm_sc_title)
+        } else if (!norm_title.is_empty()
+            && (title_has_censored_match(&norm_title, clean_sc_title)
+                || title_has_censored_match(&norm_title, &norm_sc_title)))
+            || matches_masked_title(clean_title, clean_sc_title)
+            || matches_masked_title(clean_title, &norm_sc_title)
         {
             score += 25;
-        } else if norm_sc_title.contains(&norm_title) || norm_title.contains(clean_sc_title) {
+        } else if !norm_title.is_empty()
+            && norm_title.chars().count() >= 3
+            && clean_sc_title.chars().count() >= 3
+            && (norm_sc_title.contains(&norm_title) || norm_title.contains(clean_sc_title))
+        {
             score += 20;
-        } else if token_overlap_ratio(&norm_title, clean_sc_title) >= 0.6 {
+        } else if !norm_title.is_empty() && token_overlap_ratio(&norm_title, clean_sc_title) >= 0.6 {
             score += 15;
         } else {
             continue;
@@ -732,7 +897,13 @@ fn select_best_candidate(
 }
 
 /// Extracts optional `#EXT-X-MAP:URI="..."` and all ordered HTTP(S) segment URLs from an M3U8 playlist.
-pub fn parse_hls_m3u8(m3u8: &str) -> (Option<String>, Vec<String>) {
+/// Rejects encrypted (`#EXT-X-KEY`) and master (`#EXT-X-STREAM-INF`) playlists, and resolves relative URIs.
+pub fn parse_hls_m3u8(
+    m3u8: &str,
+    base_url: &str,
+) -> Result<(Option<String>, Vec<String>), SpotCensorError> {
+    let base = Url::parse(base_url.trim())
+        .map_err(|e| SpotCensorError::Http(format!("invalid HLS base URL: {e}")))?;
     let mut init_url: Option<String> = None;
     let mut segments = Vec::new();
 
@@ -741,13 +912,28 @@ pub fn parse_hls_m3u8(m3u8: &str) -> (Option<String>, Vec<String>) {
         if line.is_empty() {
             continue;
         }
+        if line.starts_with("#EXT-X-KEY:") {
+            if !line.to_ascii_uppercase().contains("METHOD=NONE") {
+                return Err(SpotCensorError::InvalidAudio(
+                    "encrypted HLS stream is not supported".to_string(),
+                ));
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            return Err(SpotCensorError::InvalidAudio(
+                "master HLS playlist is not supported".to_string(),
+            ));
+        }
         if line.starts_with("#EXT-X-MAP:") {
             if let Some(pos) = line.find("URI=\"") {
                 let after = &line[pos + 5..];
                 if let Some(end) = after.find('"') {
-                    let uri = &after[..end];
+                    let uri = after[..end].trim();
                     if !uri.is_empty() {
-                        init_url = Some(uri.to_string());
+                        if let Ok(resolved) = base.join(uri) {
+                            init_url = Some(resolved.into());
+                        }
                     }
                 }
             }
@@ -756,12 +942,14 @@ pub fn parse_hls_m3u8(m3u8: &str) -> (Option<String>, Vec<String>) {
         if line.starts_with('#') {
             continue;
         }
-        if line.starts_with("https://") || line.starts_with("http://") {
-            segments.push(line.to_string());
+        if let Ok(resolved) = base.join(line) {
+            if matches!(resolved.scheme(), "http" | "https") {
+                segments.push(resolved.into());
+            }
         }
     }
 
-    (init_url, segments)
+    Ok((init_url, segments))
 }
 
 #[cfg(test)]
@@ -791,7 +979,8 @@ https://cdn.example.org/seg000.m4s
 https://cdn.example.org/seg001.m4s
 #EXT-X-ENDLIST
 ";
-        let (init, segs) = parse_hls_m3u8(playlist);
+        let (init, segs) = parse_hls_m3u8(playlist, "https://cdn.example.org/playlist.m3u8")
+            .expect("valid m3u8");
         assert_eq!(
             init.as_deref(),
             Some("https://cdn.example.org/init.mp4?token=1")
@@ -871,5 +1060,62 @@ https://cdn.example.org/seg001.m4s
             .expect("should pick official ALLOW track");
         assert_eq!(picked.sc_id, 1650438912);
         assert_eq!(picked.preset, "aac_160k");
+    }
+
+    #[test]
+    fn strips_extended_censor_tags_case_insensitively() {
+        assert_eq!(strip_censor_tags("Track (Radio Edit)"), "Track");
+        assert_eq!(strip_censor_tags("Track (Clean Version)"), "Track");
+        assert_eq!(strip_censor_tags("Track [Censored] (*)"), "Track");
+        assert_eq!(strip_censor_tags("Track - Clean"), "Track");
+    }
+
+    #[test]
+    fn matches_asterisk_masked_titles() {
+        assert!(matches_masked_title("F**k", "fuck"));
+        assert!(matches_masked_title("С*кс", "секс"));
+        assert!(matches_masked_title("Бл***", "блять"));
+        assert!(!matches_masked_title("Бл***", "привет"));
+    }
+
+    #[test]
+    fn parse_hls_m3u8_resolves_relative_and_rejects_encrypted_or_master() {
+        let base = "https://cf-hls-media.sndcdn.com/playlist/123/playlist.m3u8?Policy=abc";
+        let m3u8 = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:5.0,\nseg0.m4s\n";
+        let (init, segs) = parse_hls_m3u8(m3u8, base).expect("valid relative m3u8");
+        assert_eq!(
+            init.as_deref(),
+            Some("https://cf-hls-media.sndcdn.com/playlist/123/init.mp4")
+        );
+        assert_eq!(
+            segs,
+            vec!["https://cf-hls-media.sndcdn.com/playlist/123/seg0.m4s"]
+        );
+
+        let encrypted = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://x/k\"\nseg0.ts\n";
+        assert!(parse_hls_m3u8(encrypted, base).is_err());
+
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nsub.m3u8\n";
+        assert!(parse_hls_m3u8(master, base).is_err());
+    }
+
+    #[test]
+    fn non_original_keywords_and_client_id_use_boundaries() {
+        assert!(!contains_word_phrase("Oliver Tree - Alive", "live"));
+        assert!(!contains_word_phrase("Recovery", "cover"));
+        assert!(!contains_word_phrase("Слива", "слив"));
+        assert!(contains_word_phrase("Track (Slowed + Reverb)", "slowed"));
+
+        let urls = extract_asset_script_urls(r#"<script src="https://a-v2.sndcdn.com/assets/app.js?v=1"></script>"#);
+        assert_eq!(urls.len(), 1);
+
+        assert_eq!(
+            extract_client_id_from_js("client_id=getSoundCloudWebClientId"),
+            None
+        );
+        assert_eq!(
+            extract_client_id_from_js("client_id:\"abcdef1234567890abcdef1234\""),
+            Some("abcdef1234567890abcdef1234".to_string())
+        );
     }
 }

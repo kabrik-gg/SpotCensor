@@ -53,6 +53,7 @@
     async function apiGet(path) {
         const res = await fetch(`${API_BASE}${path}`, {
             method: "GET",
+            headers: { "X-SpotCensor-Client": "1" },
             cache: "no-store",
         });
         if (!res.ok) {
@@ -64,7 +65,10 @@
     async function apiPost(path, payload) {
         const res = await fetch(`${API_BASE}${path}`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+                "Content-Type": "application/json",
+                "X-SpotCensor-Client": "1",
+            },
             body: JSON.stringify(payload || {}),
             cache: "no-store",
         });
@@ -150,6 +154,19 @@
         return trackArtists.some((a) => targetArtists.includes(a) || a.includes(targetArtists));
     }
 
+    function isPlayableLocalTrack(track) {
+        if (!track || typeof track !== "object") return false;
+        const uri = String(track.uri || "");
+        if (!uri || uri.endsWith(":-1")) {
+            return false;
+        }
+        const durMs = track.duration && track.duration.milliseconds;
+        if (durMs !== undefined && durMs !== null && Number(durMs) <= 0) {
+            return false;
+        }
+        return true;
+    }
+
     async function findLocalTrack(localTitle, localArtist) {
         const LocalFilesAPI = Spicetify.Platform && Spicetify.Platform.LocalFilesAPI;
         if (!LocalFilesAPI || typeof LocalFilesAPI.getTracks !== "function") {
@@ -163,13 +180,18 @@
         if (candidates.length === 0) {
             return null;
         }
+        const playable = candidates.filter(isPlayableLocalTrack);
+        if (playable.length === 0) {
+            extLog("warn", `Local track indexed with invalid duration (-1), skipping swap for "${localTitle}"`);
+            return null;
+        }
         if (String(localTitle || "").trim().endsWith("(*)")) {
-            const preferred = candidates.find((t) => String(t.name || "").trim().endsWith("(*)"));
+            const preferred = playable.find((t) => String(t.name || "").trim().endsWith("(*)"));
             if (preferred) {
                 return preferred;
             }
         }
-        return candidates[0];
+        return playable[0];
     }
 
     async function forceLocalRescan(targetDir) {
@@ -263,14 +285,33 @@
         return curUri === expectedUri;
     }
 
+    function isRealTrackUri(uri) {
+        return typeof uri === "string" && (uri.startsWith("spotify:track:") || uri.startsWith("spotify:local:"));
+    }
+
+    function findFirstRealQueueItem(items) {
+        if (!Array.isArray(items)) return null;
+        for (const raw of items) {
+            const t = raw && (raw.contextTrack || raw);
+            if (t && isRealTrackUri(t.uri)) {
+                return t;
+            }
+        }
+        return null;
+    }
+
+    function getCurrentPlayingUri() {
+        const item = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
+        return (item && (item.uri || (item.contextTrack && item.contextTrack.uri))) || "";
+    }
+
     async function swapToLocalTrack(localUri) {
         const PlayerAPI = Spicetify.Platform && Spicetify.Platform.PlayerAPI;
-        const nextItem = Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks)
-            ? Spicetify.Queue.nextTracks[0]
-            : null;
-        const beforeTarget = nextItem && (nextItem.contextTrack || nextItem);
+        const beforeTarget = findFirstRealQueueItem(
+            Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks) ? Spicetify.Queue.nextTracks : null
+        );
 
-        // 1. Preferred: insert directly before next queued track and skip, preserving album/playlist context.
+        // 1. Preferred: insert directly before next real queued track and skip, preserving album/playlist context.
         if (PlayerAPI && typeof PlayerAPI.insertIntoQueue === "function" && beforeTarget && beforeTarget.uri) {
             try {
                 await PlayerAPI.insertIntoQueue([{ uri: localUri }], { before: beforeTarget });
@@ -279,18 +320,31 @@
                 } else {
                     Spicetify.Player.next();
                 }
-                if (await waitForTrackUri(localUri, 600)) {
+                if (await waitForTrackUri(localUri, 1200)) {
                     return true;
+                }
+                const nowHead = findFirstRealQueueItem(
+                    Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks) ? Spicetify.Queue.nextTracks : null
+                );
+                if (nowHead && nowHead.uri === localUri) {
+                    if (typeof PlayerAPI.skipToNext === "function") {
+                        await PlayerAPI.skipToNext();
+                    } else {
+                        Spicetify.Player.next();
+                    }
+                    if (await waitForTrackUri(localUri, 600)) {
+                        return true;
+                    }
                 }
             } catch (_) {}
         }
 
-        // 2. Secondary: standard Spicetify queue insertion + next().
-        if (typeof Spicetify.addToQueue === "function") {
+        // 2. Secondary: standard Spicetify queue insertion + next() ONLY when no existing queue would be skipped over.
+        if (!beforeTarget && typeof Spicetify.addToQueue === "function") {
             try {
                 await Spicetify.addToQueue([{ uri: localUri }]);
                 Spicetify.Player.next();
-                if (await waitForTrackUri(localUri, 600)) {
+                if (await waitForTrackUri(localUri, 1000)) {
                     return true;
                 }
             } catch (_) {}
@@ -300,7 +354,7 @@
         if (PlayerAPI && typeof PlayerAPI.play === "function") {
             try {
                 await PlayerAPI.play({ uri: "spotify:local-files" }, {}, { skipTo: { uri: localUri } });
-                if (await waitForTrackUri(localUri, 600)) {
+                if (await waitForTrackUri(localUri, 800)) {
                     return true;
                 }
             } catch (_) {}
@@ -309,7 +363,7 @@
         // 4. Final fallback: play local URI directly.
         if (typeof Spicetify.Player.playUri === "function") {
             await Spicetify.Player.playUri(localUri);
-            return waitForTrackUri(localUri, 400);
+            return waitForTrackUri(localUri, 600);
         }
         return false;
     }
@@ -332,12 +386,21 @@
         const album = (track.album && track.album.name) || meta.album_title || null;
         const durationMs =
             (track.duration && track.duration.milliseconds) ||
-            (meta.duration ? Number(meta.duration) : null);
+            (meta.duration ? Number(mdDurationOrMeta(meta)) : null);
+        const isExplicit =
+            track.isExplicit === true ||
+            track.explicit === true ||
+            meta.is_explicit === "true" ||
+            meta.is_explicit === true;
 
         if (!title || artists.length === 0) {
             return null;
         }
-        return { uri, title, artists, album, durationMs };
+        return { uri, title, artists, album, durationMs, isExplicit };
+    }
+
+    function mdDurationOrMeta(meta) {
+        return meta && meta.duration ? meta.duration : 0;
     }
 
     const PREWARM_TTL_MS = 30000;
@@ -461,11 +524,15 @@
     }
 
     async function onSongChange() {
+        const opId = ++currentOpId;
         const currentItem = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
         const curRawUri = (currentItem && (currentItem.uri || (currentItem.contextTrack && currentItem.contextTrack.uri))) || "";
         const prevSeenUri = lastSeenUri;
         if (curRawUri) {
             lastSeenUri = curRawUri;
+            if (curRawUri !== prevSeenUri && curRawUri !== installingReplacementUri && isRealTrackUri(curRawUri)) {
+                unavailableRecoveryOpId += 1;
+            }
         }
         scheduleCoverArtSync();
         void syncLocalLikeButton();
@@ -489,10 +556,10 @@
             typeof window.__spotcensorWaveActive === "function" &&
             window.__spotcensorWaveActive();
         if (!waveActive && prevSeenUri === lastSwappedLocalUri && meta.uri === lastSwappedOrigUri) {
-            const qNext = Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks)
-                ? Spicetify.Queue.nextTracks[0]
-                : null;
-            const qNextUri = qNext && ((qNext.contextTrack && qNext.contextTrack.uri) || qNext.uri || "");
+            const qNext = findFirstRealQueueItem(
+                Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks) ? Spicetify.Queue.nextTracks : null
+            );
+            const qNextUri = (qNext && qNext.uri) || "";
             if (now - lastBackIntentAt < 1800 || qNextUri === lastSwappedLocalUri) {
                 lastSwappedOrigUri = "";
                 lastSwappedLocalUri = "";
@@ -514,6 +581,7 @@
         if (!daemonOnline) {
             await fetchStatus();
         }
+        if (opId !== currentOpId) return;
         if (!daemonOnline) {
             if (!offlineNotified) {
                 offlineNotified = true;
@@ -525,19 +593,90 @@
             return;
         }
 
-        const opId = ++currentOpId;
+        const isStillCurrent = () =>
+            opId === currentOpId && getCurrentPlayingUri() === meta.uri;
+        if (!isStillCurrent()) return;
+
         void prefetchUpcoming();
 
         let matchRes;
         try {
             matchRes = await apiPost("/api/match", meta);
-        } catch (_) {
-            daemonOnline = false;
+        } catch (err) {
+            if (err instanceof TypeError) {
+                daemonOnline = false;
+            }
             return;
         }
 
-        if (opId !== currentOpId) return;
-        if (!matchRes || !matchRes.matched || matchRes.ignored) {
+        if (!isStillCurrent()) return;
+        if (!matchRes || matchRes.ignored) {
+            return;
+        }
+        if (!matchRes.matched) {
+            const censorSignal = detectExplicitCensorSignal(meta);
+            if (!censorSignal.isCensored) {
+                return;
+            }
+            const nowMissAt = Date.now();
+            const prevMissAt = scAutoMissCache.get(meta.uri);
+            if (prevMissAt && nowMissAt - prevMissAt < SC_AUTO_MISS_TTL_MS) {
+                return;
+            }
+            const candidate = {
+                uri: meta.uri,
+                title: meta.title,
+                artist: meta.artists.join(", "),
+                album: meta.album || "",
+                durationMs: meta.durationMs || 0,
+                coverUrl: origCoverUrl || "",
+            };
+
+            const explicitRelink = await findSpotifyRelinkTrack(candidate, { requireExplicit: true });
+            if (explicitRelink && isStillCurrent()) {
+                if (typeof window.__spotcensorWaveRegisterReplacement === "function") {
+                    try {
+                        window.__spotcensorWaveRegisterReplacement(meta.uri, explicitRelink.uri);
+                    } catch (_) {}
+                }
+                markResolvedExplicit(explicitRelink.uri);
+                tempBypassUri = explicitRelink.uri;
+                tempBypassUntil = Date.now() + 15000;
+                const label = formatTrackLabel(explicitRelink) || formatTrackLabel(candidate);
+                extLog(
+                    "info",
+                    `Auto-relinked censored track (${censorSignal.reason}) to explicit Spotify version: ${label} (${meta.uri} -> ${explicitRelink.uri})`
+                );
+                const ok = await playReplacementTrackUri(explicitRelink.uri);
+                if (ok) {
+                    notify(`SpotCensor: включена explicit-версия (${label})`);
+                    return;
+                }
+            }
+
+            if (!isStillCurrent()) return;
+            notify("SpotCensor: ищу оригинал без цензуры (SoundCloud)...");
+            const scRes = await tryRecoverViaSoundCloud(candidate, isStillCurrent, false);
+            if (scRes.ok) {
+                lastSwappedOrigUri = meta.uri;
+                lastSwappedLocalUri = getCurrentPlayingUri();
+                const label = formatTrackLabel(candidate) || (scRes.res && scRes.res.scTitle) || meta.title;
+                notify(`SpotCensor: заменено оригиналом с SoundCloud (${label})`);
+                if (scRes.res && scRes.res.ymId) {
+                    void apiPost("/api/record", {
+                        uri: meta.uri,
+                        title: meta.title,
+                        artist: meta.artists.join(", "),
+                        ymId: scRes.res.ymId,
+                    }).catch(() => {});
+                }
+            } else if (isStillCurrent()) {
+                if (scAutoMissCache.size >= 500) {
+                    const oldest = scAutoMissCache.keys().next().value;
+                    scAutoMissCache.delete(oldest);
+                }
+                scAutoMissCache.set(meta.uri, Date.now());
+            }
             return;
         }
 
@@ -567,19 +706,14 @@
                 prepRes = await apiPost("/api/prepare", meta);
                 prepMs = Math.round(performance.now() - prepStarted);
             } catch (_) {
-                if (wasPlaying && !Spicetify.Player.isPlaying()) {
+                if (wasPlaying && isStillCurrent() && !Spicetify.Player.isPlaying()) {
                     Spicetify.Player.play();
                 }
                 return;
             }
         }
 
-        if (opId !== currentOpId) return;
-        const stillSameUri =
-            Spicetify.Player.data &&
-            Spicetify.Player.data.item &&
-            Spicetify.Player.data.item.uri === meta.uri;
-        if (!stillSameUri) {
+        if (!isStillCurrent()) {
             return;
         }
 
@@ -587,7 +721,7 @@
             if (prepRes && prepRes.error) {
                 Spicetify.showNotification(`SpotCensor: ошибка загрузки (${prepRes.error})`, true);
             }
-            if (wasPlaying && !Spicetify.Player.isPlaying()) {
+            if (wasPlaying && isStillCurrent() && !Spicetify.Player.isPlaying()) {
                 Spicetify.Player.play();
             }
             return;
@@ -598,10 +732,11 @@
 
         try {
             await ensureLocalFilesReady(tracksDir);
+            if (!isStillCurrent()) return;
             const indexStarted = performance.now();
             const localTrack = await waitForLocalTrack(prepRes.localTitle, prepRes.localArtist);
             const indexMs = Math.round(performance.now() - indexStarted);
-            if (opId !== currentOpId) return;
+            if (!isStillCurrent()) return;
 
             if (!localTrack) {
                 extLog(
@@ -609,7 +744,7 @@
                     `Local track timeout after ${indexMs}ms (prepare ${prepMs}ms) for "${prepRes.localTitle}" (${prepRes.localArtist})`
                 );
                 Spicetify.showNotification("SpotCensor: локальный файл не найден в индексе Spotify", true);
-                if (wasPlaying && !Spicetify.Player.isPlaying()) {
+                if (wasPlaying && isStillCurrent() && !Spicetify.Player.isPlaying()) {
                     Spicetify.Player.play();
                 }
                 return;
@@ -619,26 +754,28 @@
             rememberOriginalTrackId(localTrack.uri, meta.uri, meta.title, meta.artists.join(", "));
             rememberOriginalCoverUrl(localTrack.uri, meta.title, meta.artists.join(", "), origCoverUrl);
             const swapped = await swapToLocalTrack(localTrack.uri);
-            lastSwappedOrigUri = meta.uri;
-            lastSwappedLocalUri = localTrack.uri;
-            lastSeenUri = localTrack.uri;
             extLog(swapped ? "info" : "warn", `Swap ${swapped ? "succeeded" : "did not verify"} for ${localTrack.uri}`);
+            if (swapped) {
+                lastSwappedOrigUri = meta.uri;
+                lastSwappedLocalUri = localTrack.uri;
+                lastSeenUri = localTrack.uri;
+
+                void apiPost("/api/record", {
+                    uri: meta.uri,
+                    title: meta.title,
+                    artist: meta.artists.join(", "),
+                    ymId: prepRes.ymId || "",
+                }).catch(() => {});
+
+                notify(`SpotCensor: ${meta.title} (оригинал)`);
+            }
             if (wasPlaying && !Spicetify.Player.isPlaying()) {
                 Spicetify.Player.play();
             }
-
-            void apiPost("/api/record", {
-                uri: meta.uri,
-                title: meta.title,
-                artist: meta.artists.join(", "),
-                ymId: prepRes.ymId || "",
-            }).catch(() => {});
-
-            notify(`SpotCensor: ${meta.title} (оригинал)`);
         } catch (err) {
             extLog("error", `Swap failed: ${err && err.message}`);
             console.error("[SpotCensor] swap failed:", err);
-            if (wasPlaying && !Spicetify.Player.isPlaying()) {
+            if (wasPlaying && isStillCurrent() && !Spicetify.Player.isPlaying()) {
                 Spicetify.Player.play();
             }
         }
@@ -917,13 +1054,7 @@
     }
 
     function startCoverObserver() {
-        const nowPlayingBar = document.querySelector(".Root__now-playing-bar");
-        const rightSidebar = document.querySelector(".Root__right-sidebar");
-        const targets =
-            nowPlayingBar && rightSidebar
-                ? [nowPlayingBar, rightSidebar]
-                : [document.querySelector(".Root__top-container") || document.body];
-        const observer = new MutationObserver((mutations) => {
+        const triggerSync = (mutations) => {
             const item = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
             const uri = (item && (item.uri || (item.contextTrack && item.contextTrack.uri))) || "";
             if (!uri.startsWith("spotify:local:")) return;
@@ -941,9 +1072,30 @@
                 coverSyncDebounce = 0;
                 syncOriginalCoverArt();
             }, 90);
-        });
-        for (const t of targets) {
-            observer.observe(t, { childList: true, subtree: true });
+        };
+
+        const observer = new MutationObserver(triggerSync);
+        let observedBar = null;
+        let observedRight = null;
+
+        const attachContainers = () => {
+            const nowPlayingBar = document.querySelector(".Root__now-playing-bar");
+            if (nowPlayingBar && nowPlayingBar !== observedBar) {
+                observedBar = nowPlayingBar;
+                observer.observe(nowPlayingBar, { childList: true, subtree: true });
+            }
+            const rightSidebar = document.querySelector(".Root__right-sidebar");
+            if (rightSidebar && rightSidebar !== observedRight) {
+                observedRight = rightSidebar;
+                observer.observe(rightSidebar, { childList: true, subtree: true });
+            }
+        };
+
+        attachContainers();
+        const topContainer = document.querySelector(".Root__top-container");
+        if (topContainer) {
+            const topObserver = new MutationObserver(() => attachContainers());
+            topObserver.observe(topContainer, { childList: true, subtree: false });
         }
     }
 
@@ -1190,12 +1342,85 @@
     let lastAutoSkippedTrack = null;
     let unavailableHookInstalled = false;
     let snackbarPatchRetries = 0;
+    let snackbarPatchInstalled = false;
 
     const recentRecoveryAttempts = new Map();
-    const relinkBlacklist = new Set();
+    const activeRecoveries = new Map();
+    const recentRecoveryResults = new Map();
+    const scAutoMissCache = new Map();
+    const relinkBlacklist = new Map();
+    const resolvedExplicitUris = new Map();
+    const handledUnavailableMessages = new Map();
+    const processedSnackObjects = new WeakSet();
     const RECOVERY_COOLDOWN_MS = 8000;
+    const SC_AUTO_MISS_TTL_MS = 60 * 60 * 1000;
+    const RELINK_BLACKLIST_TTL_MS = 10 * 60 * 1000;
+    const RESOLVED_EXPLICIT_TTL_MS = 30 * 60 * 1000;
+    const HANDLED_SNACK_TTL_MS = 10 * 1000;
     const NON_ORIGINAL_TITLE_RE = /(remix|sped up|slowed|karaoke|instrumental|cover|tribute|\blive\b|acoustic|nightcore|8d)/i;
     let unavailableRecoveryOpId = 0;
+    let lastLocalFailureAt = 0;
+    let installingReplacementUri = "";
+    let lastSkippedErrorReason = null;
+
+    function addRelinkBlacklist(uri) {
+        if (!uri) return;
+        if (relinkBlacklist.size >= 500) {
+            relinkBlacklist.delete(relinkBlacklist.keys().next().value);
+        }
+        relinkBlacklist.set(uri, Date.now());
+    }
+
+    function isRelinkBlacklisted(uri) {
+        if (!uri) return false;
+        const at = relinkBlacklist.get(uri);
+        if (!at) return false;
+        if (Date.now() - at > RELINK_BLACKLIST_TTL_MS) {
+            relinkBlacklist.delete(uri);
+            return false;
+        }
+        return true;
+    }
+
+    function markResolvedExplicit(uri) {
+        if (!uri) return;
+        if (resolvedExplicitUris.size >= 500) {
+            resolvedExplicitUris.delete(resolvedExplicitUris.keys().next().value);
+        }
+        resolvedExplicitUris.set(uri, Date.now());
+    }
+
+    function isRecentlyResolvedExplicit(uri) {
+        if (!uri) return false;
+        const at = resolvedExplicitUris.get(uri);
+        if (!at) return false;
+        if (Date.now() - at > RESOLVED_EXPLICIT_TTL_MS) {
+            resolvedExplicitUris.delete(uri);
+            return false;
+        }
+        return true;
+    }
+
+    function markHandledUnavailableMessage(msg) {
+        const key = typeof msg === "string" ? msg.trim() : "";
+        if (!key) return;
+        if (handledUnavailableMessages.size >= 100) {
+            handledUnavailableMessages.delete(handledUnavailableMessages.keys().next().value);
+        }
+        handledUnavailableMessages.set(key, Date.now());
+    }
+
+    function isHandledUnavailableMessage(msg) {
+        const key = typeof msg === "string" ? msg.trim() : "";
+        if (!key) return false;
+        const at = handledUnavailableMessages.get(key);
+        if (!at) return false;
+        if (Date.now() - at > HANDLED_SNACK_TTL_MS) {
+            handledUnavailableMessages.delete(key);
+            return false;
+        }
+        return true;
+    }
 
     function rememberBasicTrackMeta(uri, artist, title, album, durationMs) {
         const cleanUri = typeof uri === "string" ? uri.trim() : "";
@@ -1249,6 +1474,9 @@
         const track = rawItem.contextTrack || rawItem.track || rawItem;
         const md = track.metadata || {};
         const uri = typeof track.uri === "string" ? track.uri : "";
+        if (uri && !isRealTrackUri(uri)) {
+            return null;
+        }
         let title = stripSuffix(track.name || md.title || "");
         let artist = "";
         if (Array.isArray(track.artists) && track.artists.length > 0) {
@@ -1472,7 +1700,14 @@
             }
         }
         if (!uri && !artist && !title) return null;
-        return { uri, artist, title, album, durationMs };
+        return {
+            uri,
+            artist,
+            title,
+            album,
+            durationMs,
+            source: typeof candidate.source === "string" ? candidate.source : "",
+        };
     }
 
     function formatTrackLabel(info) {
@@ -1510,30 +1745,35 @@
 
     function resolveUnavailableTrackCandidate() {
         const now = Date.now();
+        const withSource = (hit, source) => (hit ? { ...hit, source } : null);
 
         if (lastRawError && now - lastRawError.at <= UNAVAILABLE_SIGNAL_TTL_MS) {
+            if (lastRawError.uri) {
+                const hit = enrichCandidateWithCache(lastRawError);
+                if (hit) return withSource(hit, "error");
+            }
             const hit = enrichCandidateWithCache(lastRawError);
-            if (hit) return hit;
+            if (hit) return withSource(hit, "error");
         }
         if (lastClickedRowTrack && now - lastClickedRowTrack.at <= UNAVAILABLE_SIGNAL_TTL_MS) {
             const hit = enrichCandidateWithCache(lastClickedRowTrack);
-            if (hit) return hit;
+            if (hit) return withSource(hit, "click");
         }
         if (lastPlayIntent && now - lastPlayIntent.at <= UNAVAILABLE_SIGNAL_TTL_MS) {
             const hit = enrichCandidateWithCache(lastPlayIntent);
-            if (hit) return hit;
+            if (hit) return withSource(hit, "intent");
         }
         if (lastSkipDirection && now - lastSkipDirection.at <= UNAVAILABLE_SIGNAL_TTL_MS && lastSkipDirection.candidate) {
             const hit = enrichCandidateWithCache(lastSkipDirection.candidate);
-            if (hit) return hit;
+            if (hit) return withSource(hit, "skip");
         }
         if (lastAutoSkippedTrack && now - lastAutoSkippedTrack.at <= UNAVAILABLE_SIGNAL_TTL_MS) {
             const hit = enrichCandidateWithCache(lastAutoSkippedTrack);
-            if (hit) return hit;
+            if (hit) return withSource(hit, "autoskip");
         }
         if (lastPlayerState && lastPlayerState.item && lastPlayerState.item.isPlayable === false) {
             const hit = enrichCandidateWithCache(lastPlayerState.item);
-            if (hit) return hit;
+            if (hit) return withSource(hit, "state");
         }
 
         const currentPlayingUri =
@@ -1548,7 +1788,7 @@
                 : null);
         if (fallbackHead && fallbackHead.uri && fallbackHead.uri !== currentPlayingUri) {
             const hit = enrichCandidateWithCache(fallbackHead);
-            if (hit) return hit;
+            if (hit) return withSource(hit, "queue_guess");
         }
         return null;
     }
@@ -1556,8 +1796,8 @@
     function isUnavailableTrackMessage(msg) {
         if (typeof msg !== "string") return false;
         const trimmed = msg.trim();
-        if (!trimmed) return false;
-        if (/(?:импортируй его\.|import it\.)\s*\([^()]+\)\s*$/i.test(trimmed)) {
+        if (!trimmed || isHandledUnavailableMessage(trimmed)) return false;
+        if (/(?:импортируй его\.|import it\.|стране\.?|region\.?|right now\.?)\s*\(.+\)\s*$/i.test(trimmed)) {
             return false;
         }
         return UNAVAILABLE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
@@ -1657,13 +1897,10 @@
             return false;
         }
         const PlayerAPI = Spicetify.Platform && Spicetify.Platform.PlayerAPI;
-        const activeUri =
-            (Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item && Spicetify.Player.data.item.uri) ||
-            "";
-        const nextItem = Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks)
-            ? Spicetify.Queue.nextTracks[0]
-            : null;
-        const beforeTarget = nextItem && (nextItem.contextTrack || nextItem);
+        const activeUri = getCurrentPlayingUri();
+        const beforeTarget = findFirstRealQueueItem(
+            Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks) ? Spicetify.Queue.nextTracks : null
+        );
 
         if (
             activeUri &&
@@ -1679,7 +1916,7 @@
                 } else {
                     Spicetify.Player.next();
                 }
-                if (await waitForTrackUri(replacementUri, 700)) {
+                if (await waitForTrackUri(replacementUri, 1200)) {
                     if (!Spicetify.Player.isPlaying()) {
                         Spicetify.Player.play();
                     }
@@ -1707,13 +1944,81 @@
         return false;
     }
 
-    async function findSpotifyRelinkTrack(candidate) {
+    function stripCensorTagsForMatch(title) {
+        let cur = stripSuffix(title);
+        const re = /\s*(?:\(|\[|-\s*)(?:clean\s*version|clean|censored\s*version|censored|edited|radio\s*edit|цензур\p{L}*|без\s+мата|приличн\p{L}*\s+верси\p{L}*|(?:0|6|12|16)\+)(?:\)|\]|\s*$)/iu;
+        for (let i = 0; i < 4; i++) {
+            const next = cur.replace(re, "").trim();
+            if (next === cur) break;
+            cur = next;
+        }
+        return cur;
+    }
+
+    function detectExplicitCensorSignal(meta) {
+        if (!meta || meta.isExplicit === true || isRecentlyResolvedExplicit(meta.uri)) {
+            return { isCensored: false, reason: "" };
+        }
+        const rawTitle = stripSuffix(meta.title || "");
+        const rawAlbum = String(meta.album || "").trim();
+        if (/\*{2,}|[\p{L}]\*[\p{L}]/u.test(rawTitle)) {
+            return { isCensored: true, reason: "masked_title" };
+        }
+        if (/(?:\(|\[|-\s*)(?:clean|censored|edited|clean\s*version|censored\s*version|цензур\p{L}*|без\s+мата)(?:\)|\]|\s*$)/iu.test(rawTitle)) {
+            return { isCensored: true, reason: "clean_tag" };
+        }
+        if (/(?:\(|\[)(?:clean|censored|edited|clean\s*version|censored\s*version|цензур\p{L}*)(?:\)|\])/iu.test(rawAlbum)) {
+            return { isCensored: true, reason: "clean_album" };
+        }
+        if (
+            /(?:^|\s|[\(\[])(?:0|6|12|16)\+(?=$|[\)\]])/.test(rawAlbum) ||
+            /(?:\(|\[)(?:0|6|12|16)\+(?:\)|\])/.test(rawTitle)
+        ) {
+            return { isCensored: true, reason: "age_censored" };
+        }
+        return { isCensored: false, reason: "" };
+    }
+
+    async function checkSpotifyTrackPlayability(uri) {
+        if (typeof uri !== "string" || !uri.startsWith("spotify:track:")) return null;
+        const trackId = uri.split(":")[2];
+        if (!trackId || !Spicetify.CosmosAsync || typeof Spicetify.CosmosAsync.get !== "function") {
+            return null;
+        }
+        try {
+            const data = await Promise.race([
+                Spicetify.CosmosAsync.get(`https://api.spotify.com/v1/tracks/${trackId}?market=from_token`),
+                sleep(2500).then(() => null),
+            ]);
+            if (!data) return null;
+            const title = stripSuffix(data.name || "");
+            const artist = Array.isArray(data.artists)
+                ? data.artists.map((a) => a && a.name).filter(Boolean).join(", ")
+                : "";
+            const album = String((data.album && data.album.name) || "").trim();
+            const durationMs = Number.isFinite(Number(data.duration_ms)) && Number(data.duration_ms) > 0
+                ? Math.round(Number(data.duration_ms))
+                : 0;
+            if (title || artist) {
+                rememberBasicTrackMeta(uri, artist, title, album, durationMs);
+            }
+            const playable =
+                data.is_playable !== false &&
+                !(data.restrictions && data.restrictions.reason);
+            return { playable, title, artist, album, durationMs };
+        } catch (_) {
+            return null;
+        }
+    }
+
+    async function findSpotifyRelinkTrack(candidate, opts = {}) {
         if (!candidate || !candidate.title) return null;
         if (!Spicetify.CosmosAsync || typeof Spicetify.CosmosAsync.get !== "function") {
             return null;
         }
 
-        const cleanTitle = stripSuffix(candidate.title);
+        const requireExplicit = Boolean(opts && opts.requireExplicit);
+        const cleanTitle = stripCensorTagsForMatch(candidate.title);
         const origNormTitle = normalizeText(cleanTitle);
         const origCoreTitle = normalizeText(stripTitleParens(cleanTitle));
         if (!origNormTitle && origCoreTitle.length < 2) return null;
@@ -1739,8 +2044,9 @@
             for (const t of items) {
                 if (!t || typeof t.uri !== "string" || !t.uri.startsWith("spotify:track:")) continue;
                 if (candidate.uri && t.uri === candidate.uri) continue;
-                if (relinkBlacklist.has(t.uri)) continue;
+                if (isRelinkBlacklisted(t.uri)) continue;
                 if (t.is_playable === false || (t.restrictions && t.restrictions.reason)) continue;
+                if (requireExplicit && t.explicit !== true) continue;
 
                 const tTitle = stripSuffix(t.name || "");
                 if (!origHasNonOriginalKeyword && NON_ORIGINAL_TITLE_RE.test(tTitle)) continue;
@@ -1897,7 +2203,7 @@
                 Spicetify.Player.play();
             }
             if (swapped) {
-                extLog("info", `[EXT] Recovered unavailable track via SpotCensor DB/Custom: ${label || uri} -> ${localTrack.uri}`);
+                extLog("info", `Recovered unavailable track via SpotCensor DB/Custom: ${label || uri} -> ${localTrack.uri}`);
                 notify(`SpotCensor: включена локальная версия (${label || title})`);
             }
             return swapped;
@@ -1906,7 +2212,7 @@
         }
     }
 
-    async function tryRecoverViaSoundCloud(candidate, opId, saveToCustom = true) {
+    async function tryRecoverViaSoundCloud(candidate, isStillValid, saveToCustom = true) {
         if (!candidate) return { ok: false, res: null };
         if (!daemonOnline) {
             await fetchStatus();
@@ -1914,6 +2220,8 @@
         if (!daemonOnline) {
             return { ok: false, res: null };
         }
+
+        const stillValid = () => (typeof isStillValid === "function" ? Boolean(isStillValid()) : true);
 
         const artists = splitArtists(candidate.artist || "");
         const title = stripSuffix(candidate.title || "");
@@ -1937,7 +2245,7 @@
             return { ok: false, res: null };
         }
 
-        if (opId !== null && opId !== unavailableRecoveryOpId) {
+        if (!stillValid()) {
             return { ok: false, res };
         }
         if (!res || !res.ready || !res.localTitle || !res.localArtist) {
@@ -1950,7 +2258,7 @@
             if (!localTrack) {
                 return { ok: false, res };
             }
-            if (opId !== null && opId !== unavailableRecoveryOpId) {
+            if (!stillValid()) {
                 return { ok: false, res };
             }
 
@@ -1976,7 +2284,7 @@
             if (swapped) {
                 extLog(
                     "info",
-                    `[EXT] Replaced track via SoundCloud: ${label || uri} -> sc:${res.scTitle || ""} (${localTrack.uri})`
+                    `Replaced track via SoundCloud: ${label || uri} -> sc:${res.scTitle || ""} (${localTrack.uri})`
                 );
             }
             return { ok: swapped, res };
@@ -1985,72 +2293,173 @@
         }
     }
 
-    async function runUnavailableRecovery(initialCandidate, opId) {
-        let candidate = enrichCandidateWithCache(initialCandidate);
-        if (!candidate) return;
-
-        if (
-            candidate.uri &&
-            candidate.uri.startsWith("spotify:track:") &&
-            (!candidate.title || !candidate.artist || !candidate.durationMs)
-        ) {
-            const fetched = await fetchTrackLabelByUri(candidate.uri);
-            if (opId !== unavailableRecoveryOpId) return;
-            if (fetched) {
-                candidate = {
-                    uri: candidate.uri,
-                    artist: candidate.artist || fetched.artist || "",
-                    title: candidate.title || fetched.title || "",
-                    album: candidate.album || fetched.album || "",
-                    durationMs: candidate.durationMs || fetched.durationMs || 0,
-                };
-            }
-        }
-
-        if (opId !== unavailableRecoveryOpId) return;
-        if (await tryRecoverViaSpotCensorDb(candidate, opId)) {
-            return;
-        }
-
-        if (opId !== unavailableRecoveryOpId) return;
-        const relink = await findSpotifyRelinkTrack(candidate);
-        if (relink && opId === unavailableRecoveryOpId) {
-            if (typeof window.__spotcensorWaveRegisterReplacement === "function") {
-                try {
-                    window.__spotcensorWaveRegisterReplacement(candidate.uri, relink.uri);
-                } catch (_) {}
-            }
-            const label = formatTrackLabel(relink) || formatTrackLabel(candidate);
-            extLog("info", `[EXT] Relinked unavailable track in Spotify: ${label} (${candidate.uri || "none"} -> ${relink.uri})`);
-            const ok = await playReplacementTrackUri(relink.uri);
-            if (ok) {
-                notify(`SpotCensor: включена доступная версия (${label})`);
-                return;
-            }
-            relinkBlacklist.add(relink.uri);
-        }
-
-        if (opId !== unavailableRecoveryOpId) return;
-        const scAttempt = await tryRecoverViaSoundCloud(candidate, opId, true);
-        if (scAttempt.ok) {
-            const label = formatTrackLabel(candidate) || (scAttempt.res && scAttempt.res.scTitle) || "";
-            notify(`SpotCensor: найдено на SoundCloud (${label})`);
-        }
-    }
-
-    function scheduleUnavailableRecovery(initialCandidate) {
-        const candidate = enrichCandidateWithCache(initialCandidate);
-        if (!candidate) return;
-
+    function getRecoveryKey(candidate) {
+        if (!candidate) return "";
         const key =
             candidate.uri ||
             `${normalizeText(candidate.artist || "")}|${normalizeText(candidate.title || "")}`;
-        if (!key || key === "|") return;
+        return key && key !== "|" ? key : "";
+    }
+
+    function showDeferredUnavailableToast(baseMessage, candidate) {
+        const finalMsg = appendTrackToUnavailableMessage(
+            baseMessage,
+            candidate && candidate.artist,
+            candidate && candidate.title
+        );
+        markHandledUnavailableMessage(finalMsg);
+        if (Spicetify.Snackbar && typeof Spicetify.Snackbar.enqueueSnackbar === "function") {
+            try {
+                Spicetify.Snackbar.enqueueSnackbar(finalMsg);
+                return;
+            } catch (_) {}
+        }
+        if (typeof Spicetify.showNotification === "function") {
+            Spicetify.showNotification(finalMsg, true);
+        }
+    }
+
+    async function runUnavailableRecovery(initialCandidate, opId, key) {
+        let candidate = enrichCandidateWithCache(initialCandidate);
+        let recovered = false;
+
+        try {
+            if (!candidate) return false;
+
+            if (candidate.uri && candidate.uri.startsWith("spotify:local:")) {
+                lastLocalFailureAt = Date.now();
+                const origUri = resolveOriginalUri(candidate.uri);
+                if (origUri && origUri.startsWith("spotify:track:")) {
+                    tempBypassUri = origUri;
+                    tempBypassUntil = Date.now() + 15000;
+                    extLog("warn", `Local replacement failed to play, reverting to Spotify original: ${origUri}`);
+                    installingReplacementUri = origUri;
+                    const reverted = await playReplacementTrackUri(origUri);
+                    recovered = Boolean(reverted);
+                } else {
+                    extLog("warn", `Local track failed to play, skipping recovery loop: ${candidate.uri}`);
+                }
+                return recovered;
+            }
+
+            if (
+                candidate.uri &&
+                candidate.uri.startsWith("spotify:track:") &&
+                (!candidate.title || !candidate.artist || !candidate.durationMs)
+            ) {
+                const fetched = await fetchTrackLabelByUri(candidate.uri);
+                if (opId !== unavailableRecoveryOpId) return false;
+                if (fetched) {
+                    candidate = {
+                        uri: candidate.uri,
+                        artist: candidate.artist || fetched.artist || "",
+                        title: candidate.title || fetched.title || "",
+                        album: candidate.album || fetched.album || "",
+                        durationMs: candidate.durationMs || fetched.durationMs || 0,
+                        source: candidate.source || "",
+                    };
+                }
+            }
+
+            if (opId !== unavailableRecoveryOpId) return false;
+            if (await tryRecoverViaSpotCensorDb(candidate, opId)) {
+                recovered = true;
+                return true;
+            }
+
+            if (opId !== unavailableRecoveryOpId) return false;
+            const relink = await findSpotifyRelinkTrack(candidate);
+            if (relink && opId === unavailableRecoveryOpId) {
+                if (typeof window.__spotcensorWaveRegisterReplacement === "function") {
+                    try {
+                        window.__spotcensorWaveRegisterReplacement(candidate.uri, relink.uri);
+                    } catch (_) {}
+                }
+                const label = formatTrackLabel(relink) || formatTrackLabel(candidate);
+                extLog("info", `Relinked unavailable track in Spotify: ${label} (${candidate.uri || "none"} -> ${relink.uri})`);
+                installingReplacementUri = relink.uri;
+                const ok = await playReplacementTrackUri(relink.uri);
+                if (ok) {
+                    notify(`SpotCensor: включена доступная версия (${label})`);
+                    recovered = true;
+                    return true;
+                }
+                addRelinkBlacklist(relink.uri);
+            }
+
+            if (opId !== unavailableRecoveryOpId) return false;
+            const canTryAutoSoundCloud =
+                candidate.uri &&
+                candidate.uri.startsWith("spotify:track:") &&
+                (candidate.source !== "queue_guess" || Date.now() - lastLocalFailureAt >= 5000);
+            if (canTryAutoSoundCloud) {
+                if (candidate.source !== "error" && candidate.source !== "state") {
+                    const playCheck = await checkSpotifyTrackPlayability(candidate.uri);
+                    if (opId !== unavailableRecoveryOpId) return false;
+                    if (playCheck && playCheck.playable === true) {
+                        extLog("info", `Skipping SoundCloud fallback — track is playable in Spotify: ${candidate.uri}`);
+                        return false;
+                    }
+                }
+                const scAttempt = await tryRecoverViaSoundCloud(
+                    candidate,
+                    () => opId === unavailableRecoveryOpId,
+                    true
+                );
+                if (scAttempt.ok) {
+                    const label = formatTrackLabel(candidate) || (scAttempt.res && scAttempt.res.scTitle) || "";
+                    notify(`SpotCensor: найдено на SoundCloud (${label})`);
+                    recovered = true;
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            installingReplacementUri = "";
+            if (key) {
+                if (recovered || opId === unavailableRecoveryOpId) {
+                    if (recentRecoveryResults.size >= 200) {
+                        const oldestRes = recentRecoveryResults.keys().next().value;
+                        recentRecoveryResults.delete(oldestRes);
+                    }
+                    recentRecoveryResults.set(key, { recovered, at: Date.now() });
+                }
+
+                const active = activeRecoveries.get(key);
+                if (active && active.opId === opId) {
+                    activeRecoveries.delete(key);
+                    if (!recovered && opId === unavailableRecoveryOpId && active.deferredMessage) {
+                        showDeferredUnavailableToast(active.deferredMessage, candidate || active.candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    function scheduleUnavailableRecovery(initialCandidate, deferredMessage = null) {
+        const candidate = enrichCandidateWithCache(initialCandidate);
+        if (!candidate) return "show";
+
+        const key = getRecoveryKey(candidate);
+        if (!key) return "show";
+
+        const existingActive = activeRecoveries.get(key);
+        if (existingActive) {
+            if (deferredMessage && !existingActive.deferredMessage) {
+                existingActive.deferredMessage = deferredMessage;
+            }
+            return "pending";
+        }
 
         const now = Date.now();
+        const prevResult = recentRecoveryResults.get(key);
+        if (prevResult && now - prevResult.at < RECOVERY_COOLDOWN_MS) {
+            return prevResult.recovered ? "suppressed" : "show";
+        }
+
         const prevAt = recentRecoveryAttempts.get(key);
         if (prevAt && now - prevAt < RECOVERY_COOLDOWN_MS) {
-            return;
+            return "show";
         }
         if (recentRecoveryAttempts.size >= 200) {
             const oldestKey = recentRecoveryAttempts.keys().next().value;
@@ -2059,30 +2468,48 @@
         recentRecoveryAttempts.set(key, now);
 
         if (candidate.uri && candidate.uri.startsWith("spotify:track:")) {
-            relinkBlacklist.add(candidate.uri);
+            addRelinkBlacklist(candidate.uri);
         }
 
         const opId = ++unavailableRecoveryOpId;
-        void runUnavailableRecovery(candidate, opId);
+        activeRecoveries.set(key, {
+            opId,
+            deferredMessage: deferredMessage || null,
+            candidate,
+        });
+        void runUnavailableRecovery(candidate, opId, key);
+        return "pending";
     }
 
     function processSnackItemForUnavailableTrack(snack) {
-        if (!snack || snack.__scEnriched || typeof snack.message !== "string") {
-            return snack;
+        if (!snack || processedSnackObjects.has(snack) || typeof snack.message !== "string") {
+            return { suppress: false, snack };
         }
+        processedSnackObjects.add(snack);
         if (!isUnavailableTrackMessage(snack.message)) {
-            return snack;
+            return { suppress: false, snack };
         }
-        snack.__scEnriched = true;
 
         const candidate = resolveUnavailableTrackCandidate();
-        if (!candidate) return snack;
+        if (!candidate) {
+            return { suppress: false, snack };
+        }
 
-        scheduleUnavailableRecovery(candidate);
+        const skipRecent =
+            lastSkippedErrorReason && Date.now() - lastSkippedErrorReason.at <= UNAVAILABLE_SIGNAL_TTL_MS;
+        if (!skipRecent) {
+            const decision = scheduleUnavailableRecovery(candidate, snack.message);
+            if (decision === "pending" || decision === "suppressed") {
+                return { suppress: true, snack };
+            }
+        }
 
         if (candidate.artist || candidate.title) {
-            snack.message = appendTrackToUnavailableMessage(snack.message, candidate.artist, candidate.title);
-            return snack;
+            const enrichedMsg = appendTrackToUnavailableMessage(snack.message, candidate.artist, candidate.title);
+            markHandledUnavailableMessage(enrichedMsg);
+            const nextSnack = Object.assign({}, snack, { message: enrichedMsg });
+            processedSnackObjects.add(nextSnack);
+            return { suppress: false, snack: nextSnack };
         }
 
         if (candidate.uri && candidate.uri.startsWith("spotify:track:")) {
@@ -2093,7 +2520,7 @@
                 }
             });
         }
-        return snack;
+        return { suppress: false, snack };
     }
 
     function installSnackbarPatch() {
@@ -2110,22 +2537,31 @@
         }
         const origHandleDisplaySnack = Snackbar.handleDisplaySnack;
         const wrappedHandleDisplaySnack = function (nextState) {
-            try {
-                if (nextState && Array.isArray(nextState.queue)) {
-                    for (const snack of nextState.queue) {
-                        processSnackItemForUnavailableTrack(snack);
+            const transformList = (list) => {
+                const out = [];
+                for (const snack of list) {
+                    try {
+                        const res = processSnackItemForUnavailableTrack(snack);
+                        if (!res.suppress) out.push(res.snack);
+                    } catch (_) {
+                        out.push(snack);
                     }
                 }
+                return out;
+            };
+            try {
+                if (nextState && Array.isArray(nextState.queue)) {
+                    nextState.queue = transformList(nextState.queue);
+                }
                 if (nextState && Array.isArray(nextState.snacks)) {
-                    for (const snack of nextState.snacks) {
-                        processSnackItemForUnavailableTrack(snack);
-                    }
+                    nextState.snacks = transformList(nextState.snacks);
                 }
             } catch (_) {}
             return origHandleDisplaySnack.apply(this, arguments);
         };
         wrappedHandleDisplaySnack.__scUnavailableWrapped = true;
         Snackbar.handleDisplaySnack = wrappedHandleDisplaySnack;
+        snackbarPatchInstalled = true;
     }
 
     function handleDomSnackbarElement(el) {
@@ -2140,6 +2576,7 @@
         if (candidate.artist || candidate.title) {
             for (const tn of textNodes) {
                 tn.nodeValue = appendTrackToUnavailableMessage(tn.nodeValue, candidate.artist, candidate.title);
+                markHandledUnavailableMessage(tn.nodeValue);
             }
             return;
         }
@@ -2149,6 +2586,7 @@
                 if (!resolved || (!resolved.artist && !resolved.title)) return;
                 for (const tn of findUnavailableSnackbarTextNodes(el)) {
                     tn.nodeValue = appendTrackToUnavailableMessage(tn.nodeValue, resolved.artist, resolved.title);
+                    markHandledUnavailableMessage(tn.nodeValue);
                 }
             });
         }
@@ -2157,10 +2595,22 @@
     function installSnackbarDomObserver() {
         if (!document.body || typeof MutationObserver !== "function") return;
         const selector = '.notistack-Snackbar, [role="alert"], #notistack-snackbar';
+        const looksLikeSnackbarRoot = (el) => {
+            const cls = typeof el.className === "string" ? el.className : "";
+            const id = el.id || "";
+            const role = el.getAttribute ? el.getAttribute("role") : "";
+            return (
+                cls.includes("notistack") ||
+                cls.includes("Snackbar") ||
+                id.includes("snackbar") ||
+                role === "alert"
+            );
+        };
         const observer = new MutationObserver((mutations) => {
+            if (snackbarPatchInstalled) return;
             for (const m of mutations) {
                 for (const node of m.addedNodes) {
-                    if (!node || node.nodeType !== 1) continue;
+                    if (!node || node.nodeType !== 1 || !looksLikeSnackbarRoot(node)) continue;
                     if (typeof node.matches === "function" && node.matches(selector)) {
                         handleDomSnackbarElement(node);
                     }
@@ -2234,6 +2684,7 @@
                     "explicit_content_filtered",
                 ];
                 if (reasons.some((r) => skipReasons.includes(r))) {
+                    lastSkippedErrorReason = { reason: reasons.join(","), at: Date.now() };
                     return;
                 }
                 const candidate = resolveUnavailableTrackCandidate();
@@ -2268,6 +2719,9 @@
                     if (uri && (artist || title)) {
                         rememberBasicTrackMeta(uri, artist, title);
                     }
+                    if (uri && uri.startsWith("spotify:local:")) {
+                        lastLocalFailureAt = Date.now();
+                    }
                     lastRawError = {
                         uri,
                         artist,
@@ -2278,7 +2732,7 @@
                     if (uri || dataKeys.length > 0) {
                         extLog(
                             "info",
-                            `[EXT] Playback error signal code=${String(rawErr.code)} keys=[${dataKeys.join(",")}] uri=${uri || "none"}`
+                            `Playback error signal code=${String(rawErr.code)} keys=[${dataKeys.join(",")}] uri=${uri || "none"}`
                         );
                     }
                 });

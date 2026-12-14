@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 use crate::config::{
-    load_json_or_default, save_json_atomic, AppPaths, Logger, Overrides, Settings, Stats,
+    load_json_with_backup, save_json_atomic, write_bytes_atomic, AppPaths, Logger, Overrides,
+    Settings, Stats,
 };
 use crate::db::{self, SyncCache, SyncStatus};
 use crate::downloader::{is_safe_file_name, Downloader};
@@ -34,16 +35,30 @@ pub struct AppState {
 
 impl AppState {
     pub fn load(paths: AppPaths) -> Result<Arc<Self>, SpotCensorError> {
-        let settings: Settings = load_json_or_default(&paths.settings_path);
-        let overrides: Overrides = load_json_or_default(&paths.overrides_path);
-        let mut wave: WaveState = load_json_or_default(&paths.wave_path);
-        if wave.apply_time_decay() {
+        let logger = Logger::new(paths.log_path.clone());
+
+        let (settings, settings_err): (Settings, _) = load_json_with_backup(&paths.settings_path);
+        if let Some(msg) = settings_err {
+            logger.warn(&format!("settings.json {msg}"));
+        }
+        let (overrides, overrides_err): (Overrides, _) =
+            load_json_with_backup(&paths.overrides_path);
+        if let Some(msg) = overrides_err {
+            logger.warn(&format!("overrides.json {msg}"));
+        }
+        let (mut wave, wave_err): (WaveState, _) = load_json_with_backup(&paths.wave_path);
+        if let Some(ref msg) = wave_err {
+            logger.warn(&format!("wave.json {msg}"));
+        }
+        if wave.apply_time_decay() && wave_err.is_none() {
             let _ = save_json_atomic(&paths.wave_path, &wave);
         }
-        let mut stats: Stats = load_json_or_default(&paths.stats_path);
+        let (mut stats, stats_err): (Stats, _) = load_json_with_backup(&paths.stats_path);
+        if let Some(msg) = stats_err {
+            logger.warn(&format!("stats.json {msg}"));
+        }
         stats.roll_day();
 
-        let logger = Logger::new(paths.log_path.clone());
         let downloader = Downloader::new(paths.clone())?;
         let lyrics = LyricsProvider::new(paths.clone())?;
         let soundcloud = SoundCloudClient::new()?;
@@ -198,20 +213,25 @@ impl AppState {
                 "unsupported custom audio extension".to_string(),
             ));
         }
+        if bytes.is_empty() {
+            return Err(SpotCensorError::InvalidAudio(
+                "custom audio payload is empty".to_string(),
+            ));
+        }
         let file_name = format!("{id}.{ext}");
+        if !is_safe_file_name(&file_name) {
+            return Err(SpotCensorError::InvalidAudio(
+                "unsafe custom audio filename".to_string(),
+            ));
+        }
         let dst = self.paths.custom_dir.join(&file_name);
-        let tmp = self
-            .paths
-            .staging_dir
-            .join(format!("custom_{id}_{ext}.tmp"));
-        fs::write(&tmp, bytes)?;
-        if let Err(err) = fs::rename(&tmp, &dst) {
-            if dst.exists() {
-                let _ = fs::remove_file(&dst);
-                fs::rename(&tmp, &dst)?;
-            } else {
-                let _ = fs::remove_file(&tmp);
-                return Err(SpotCensorError::Io(err));
+        write_bytes_atomic(&self.paths.staging_dir, &dst, bytes)?;
+
+        let opposite_ext = if ext == "m4a" { "mp3" } else { "m4a" };
+        let _ = fs::remove_file(self.paths.custom_dir.join(format!("{id}.{opposite_ext}")));
+        if let Ok(mut o) = self.overrides.write() {
+            if o.custom_files.remove(uri).is_some() {
+                let _ = save_json_atomic(&self.paths.overrides_path, &*o);
             }
         }
         Ok(dst)
@@ -356,6 +376,18 @@ impl AppState {
             .map(|s| s.extra_list_urls.clone())
             .unwrap_or_default();
         thread::spawn(move || {
+            struct SyncInFlightGuard {
+                state: Arc<AppState>,
+            }
+            impl Drop for SyncInFlightGuard {
+                fn drop(&mut self) {
+                    self.state.sync_in_flight.store(false, Ordering::SeqCst);
+                }
+            }
+            let _guard = SyncInFlightGuard {
+                state: Arc::clone(&state),
+            };
+
             if let Err(err) = db::sync_database(
                 &state.paths,
                 &extra_urls,
@@ -367,7 +399,6 @@ impl AppState {
             ) {
                 state.logger.error(&format!("Database sync failed: {err}"));
             }
-            state.sync_in_flight.store(false, Ordering::SeqCst);
         });
         true
     }

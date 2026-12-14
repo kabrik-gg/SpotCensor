@@ -5,6 +5,7 @@ mod db;
 mod downloader;
 mod error;
 mod lyrics;
+mod mp4_remux;
 mod normalize;
 mod server;
 mod soundcloud;
@@ -69,7 +70,7 @@ fn main() -> anyhow::Result<()> {
     let (port, sync_interval_mins) = state
         .settings
         .read()
-        .map(|s| (s.port, s.sync_interval_mins.max(5)))
+        .map(|s| (s.port, s.sync_interval_mins.clamp(5, 1440)))
         .unwrap_or((41957, 30));
 
     // Start initial DB sync immediately in background.
@@ -78,7 +79,7 @@ fn main() -> anyhow::Result<()> {
     // Periodic background DB sync thread.
     let periodic_state = Arc::clone(&state);
     thread::spawn(move || loop {
-        thread::sleep(Duration::from_secs(sync_interval_mins * 60));
+        thread::sleep(Duration::from_secs(sync_interval_mins.saturating_mul(60)));
         periodic_state.trigger_sync();
     });
 

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -272,68 +273,113 @@ impl PrefetchPool {
                 continue;
             };
 
-            // Yield bandwidth to active user-triggered downloads (up to 20s).
-            let mut waited_ms = 0u64;
-            while state.downloader.has_active_foreground() && waited_ms < 20_000 {
-                thread::sleep(Duration::from_millis(50));
-                waited_ms += 50;
+            struct QueuedIdGuard<'a> {
+                pool: &'a PrefetchPool,
+                ym_id: String,
             }
-
-            let req = TagRequest {
-                spotify_title: &job.title,
-                spotify_artists: &job.artists,
-                spotify_album: job.album.as_deref(),
-                tag_suffix: job.tag_suffix,
+            impl Drop for QueuedIdGuard<'_> {
+                fn drop(&mut self) {
+                    if let Ok(mut q) = self.pool.inner.lock() {
+                        q.queued_ids.remove(&self.ym_id);
+                    }
+                }
+            }
+            let _queued_guard = QueuedIdGuard {
+                pool: self,
+                ym_id: job.entry.ym_id.clone(),
             };
-            match state.downloader.prepare_background(&job.entry, &req, &state.logger) {
-                Ok(prep) => {
-                    if let Ok(mut q) = self.inner.lock() {
-                        q.failed_until.remove(&job.entry.ym_id);
-                    }
-                    if !prep.already_cached {
-                        state
-                            .downloader
-                            .enforce_cache_limit(state.max_cache_mb(), &state.logger);
-                    }
-                    if let Some(lrc_url) = job.entry.lyrics_url.as_deref() {
-                        let _ = state
-                            .lyrics
-                            .fetch_or_cached(&job.entry.ym_id, lrc_url, &state.logger);
-                    }
-                }
-                Err(err) => {
-                    if let Ok(mut q) = self.inner.lock() {
-                        q.failed_until
-                            .insert(job.entry.ym_id.clone(), Instant::now() + PREFETCH_FAIL_COOLDOWN);
-                    }
-                    state
-                        .logger
-                        .warn(&format!("Prefetch failed for {}: {err}", job.entry.ym_id));
-                }
-            }
 
-            if let Ok(mut q) = self.inner.lock() {
-                q.queued_ids.remove(&job.entry.ym_id);
+            let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Yield bandwidth to active user-triggered downloads (up to 20s).
+                let mut waited_ms = 0u64;
+                while state.downloader.has_active_foreground() && waited_ms < 20_000 {
+                    thread::sleep(Duration::from_millis(50));
+                    waited_ms += 50;
+                }
+
+                let req = TagRequest {
+                    spotify_title: &job.title,
+                    spotify_artists: &job.artists,
+                    spotify_album: job.album.as_deref(),
+                    tag_suffix: job.tag_suffix,
+                };
+                match state.downloader.prepare_background(&job.entry, &req, &state.logger) {
+                    Ok(prep) => {
+                        if let Ok(mut q) = self.inner.lock() {
+                            q.failed_until.remove(&job.entry.ym_id);
+                        }
+                        if !prep.already_cached {
+                            state
+                                .downloader
+                                .enforce_cache_limit(state.max_cache_mb(), &state.logger);
+                        }
+                        if let Some(lrc_url) = job.entry.lyrics_url.as_deref() {
+                            let _ = state
+                                .lyrics
+                                .fetch_or_cached(&job.entry.ym_id, lrc_url, &state.logger);
+                        }
+                    }
+                    Err(err) => {
+                        if let Ok(mut q) = self.inner.lock() {
+                            q.failed_until
+                                .insert(job.entry.ym_id.clone(), Instant::now() + PREFETCH_FAIL_COOLDOWN);
+                        }
+                        state
+                            .logger
+                            .warn(&format!("Prefetch failed for {}: {err}", job.entry.ym_id));
+                    }
+                }
+            }));
+            if run_res.is_err() {
+                state
+                    .logger
+                    .error(&format!("Prefetch worker panicked on {}", job.entry.ym_id));
             }
         }
     }
 }
 
-/// Starts the local HTTP API server on `127.0.0.1:<port>`.
+/// Starts the local HTTP API server on `127.0.0.1:<port>` using a bounded worker pool.
 pub fn spawn_server(state: Arc<AppState>, port: u16) -> Result<(), String> {
+    const HTTP_WORKERS: usize = 16;
+    const HTTP_QUEUE_CAP: usize = 64;
+
     let addr = format!("127.0.0.1:{port}");
     let server = Server::http(&addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
     state.logger.info(&format!("HTTP API listening on http://{addr}"));
 
     let prefetch_pool = PrefetchPool::spawn(Arc::clone(&state));
+    let (tx, rx) = mpsc::sync_channel::<Request>(HTTP_QUEUE_CAP);
+    let shared_rx = Arc::new(Mutex::new(rx));
+
+    for _ in 0..HTTP_WORKERS {
+        let st = Arc::clone(&state);
+        let pool = Arc::clone(&prefetch_pool);
+        let worker_rx = Arc::clone(&shared_rx);
+        thread::spawn(move || loop {
+            let req = {
+                let Ok(guard) = worker_rx.lock() else {
+                    return;
+                };
+                match guard.recv() {
+                    Ok(r) => r,
+                    Err(_) => return,
+                }
+            };
+            handle_request(req, &st, &pool, port);
+        });
+    }
 
     thread::spawn(move || {
         for request in server.incoming_requests() {
-            let st = Arc::clone(&state);
-            let pool = Arc::clone(&prefetch_pool);
-            thread::spawn(move || {
-                handle_request(request, &st, &pool);
-            });
+            if let Err(TrySendError::Full(req)) = tx.try_send(request) {
+                send_json(
+                    req,
+                    503,
+                    &serde_json::json!({ "error": "server busy" }),
+                    None,
+                );
+            }
         }
     });
 
@@ -347,12 +393,51 @@ fn is_allowed_origin(origin: &str) -> bool {
     )
 }
 
-fn request_origin(request: &Request) -> Option<String> {
+enum OriginCheck {
+    Missing,
+    Allowed(String),
+    Forbidden,
+}
+
+fn check_origin(request: &Request) -> OriginCheck {
+    let mut origins = request
+        .headers()
+        .iter()
+        .filter(|h| h.field.equiv("Origin"))
+        .map(|h| h.value.as_str().trim().to_string());
+    let Some(first) = origins.next() else {
+        return OriginCheck::Missing;
+    };
+    if origins.next().is_some() {
+        return OriginCheck::Forbidden;
+    }
+    if is_allowed_origin(&first) {
+        OriginCheck::Allowed(first)
+    } else {
+        OriginCheck::Forbidden
+    }
+}
+
+fn is_allowed_host(request: &Request, port: u16) -> bool {
+    let mut hosts = request
+        .headers()
+        .iter()
+        .filter(|h| h.field.equiv("Host"))
+        .map(|h| h.value.as_str().trim().to_ascii_lowercase());
+    let Some(first) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return false;
+    }
+    first == format!("127.0.0.1:{port}") || first == format!("localhost:{port}")
+}
+
+fn has_client_header(request: &Request) -> bool {
     request
         .headers()
         .iter()
-        .find(|h| h.field.equiv("Origin"))
-        .map(|h| h.value.as_str().trim().to_string())
+        .any(|h| h.field.equiv("X-SpotCensor-Client") && h.value.as_str().trim() == "1")
 }
 
 fn sanitize_log_message(raw: &str) -> String {
@@ -369,8 +454,9 @@ fn cors_headers(allowed_origin: Option<&str>) -> Vec<Header> {
         pairs.push(("Access-Control-Allow-Origin", origin));
         pairs.push(("Vary", "Origin"));
         pairs.push(("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));
-        pairs.push(("Access-Control-Allow-Headers", "Content-Type"));
+        pairs.push(("Access-Control-Allow-Headers", "Content-Type, X-SpotCensor-Client"));
         pairs.push(("Access-Control-Allow-Private-Network", "true"));
+        pairs.push(("Access-Control-Max-Age", "600"));
     }
     pairs
         .into_iter()
@@ -403,14 +489,19 @@ fn send_empty(request: Request, code: u16, allowed_origin: Option<&str>) {
     let _ = request.respond(resp);
 }
 
-fn read_json_body<T: for<'de> Deserialize<'de>>(request: &mut Request) -> Result<T, String> {
+const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
+
+fn read_json_body<T: for<'de> Deserialize<'de>>(request: &mut Request) -> Result<T, (u16, String)> {
     let mut raw = Vec::new();
     request
         .as_reader()
-        .take(1024 * 1024)
+        .take((MAX_JSON_BODY_BYTES + 1) as u64)
         .read_to_end(&mut raw)
-        .map_err(|e| e.to_string())?;
-    serde_json::from_slice(&raw).map_err(|e| e.to_string())
+        .map_err(|e| (400u16, e.to_string()))?;
+    if raw.len() > MAX_JSON_BODY_BYTES {
+        return Err((413, "request body exceeds 1 MiB limit".to_string()));
+    }
+    serde_json::from_slice(&raw).map_err(|e| (400u16, e.to_string()))
 }
 
 fn find_match(state: &AppState, q: &TrackQuery) -> Option<TrackEntry> {
@@ -458,10 +549,26 @@ fn send_lyrics_not_found(request: Request, allowed_origin: Option<&str>) {
     );
 }
 
-fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &Arc<PrefetchPool>) {
-    let origin = request_origin(&request);
-    if let Some(ref o) = origin {
-        if !is_allowed_origin(o) {
+fn handle_request(
+    mut request: Request,
+    state: &Arc<AppState>,
+    prefetch_pool: &Arc<PrefetchPool>,
+    port: u16,
+) {
+    if !is_allowed_host(&request, port) {
+        send_json(
+            request,
+            403,
+            &serde_json::json!({ "error": "forbidden host" }),
+            None,
+        );
+        return;
+    }
+
+    let origin_header = match check_origin(&request) {
+        OriginCheck::Allowed(o) => Some(o),
+        OriginCheck::Missing => None,
+        OriginCheck::Forbidden => {
             send_json(
                 request,
                 403,
@@ -470,11 +577,21 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
             );
             return;
         }
-    }
-    let allowed_origin = origin.as_deref();
+    };
+    let allowed_origin = origin_header.as_deref();
 
     if request.method() == &Method::Options {
         send_empty(request, 204, allowed_origin);
+        return;
+    }
+
+    if allowed_origin.is_none() && !has_client_header(&request) {
+        send_json(
+            request,
+            403,
+            &serde_json::json!({ "error": "missing client header" }),
+            None,
+        );
         return;
     }
 
@@ -510,7 +627,11 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                 lyrics_count: sync.lyrics_count,
                 cached_files,
                 cache_size_bytes,
-                tracks_dir: state.paths.tracks_dir.to_string_lossy().into_owned(),
+                tracks_dir: if allowed_origin.is_some() {
+                    state.paths.tracks_dir.to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                },
                 replaced_today: today,
                 replaced_total: total,
                 last_error: sync.last_error,
@@ -521,8 +642,8 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
         (&Method::Post, "/api/lyrics") => {
             let mut q: TrackQuery = match read_json_body(&mut request) {
                 Ok(v) => v,
-                Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                Err((code, e)) => {
+                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -553,7 +674,11 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                                     found: true,
                                     source: Some("fkcensor".to_string()),
                                     ym_id: Some(entry.ym_id.clone()),
-                                    synced_lyrics: Some(parsed.synced_lyrics),
+                                    synced_lyrics: if parsed.lines.is_empty() {
+                                        None
+                                    } else {
+                                        Some(parsed.synced_lyrics)
+                                    },
                                     plain_lyrics: Some(parsed.plain_lyrics),
                                     spotify_color_lyrics: Some(color),
                                 },
@@ -607,7 +732,11 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
                             found: true,
                             source: Some("lrclib".to_string()),
                             ym_id: matched.map(|e| e.ym_id),
-                            synced_lyrics: Some(parsed.synced_lyrics),
+                            synced_lyrics: if parsed.lines.is_empty() {
+                                None
+                            } else {
+                                Some(parsed.synced_lyrics)
+                            },
                             plain_lyrics: Some(parsed.plain_lyrics),
                             spotify_color_lyrics: Some(color),
                         },
@@ -623,8 +752,8 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
         (&Method::Post, "/api/match") => {
             let q: TrackQuery = match read_json_body(&mut request) {
                 Ok(v) => v,
-                Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                Err((code, e)) => {
+                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -753,8 +882,8 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
         (&Method::Post, "/api/prepare") => {
             let q: TrackQuery = match read_json_body(&mut request) {
                 Ok(v) => v,
-                Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                Err((code, e)) => {
+                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -911,8 +1040,8 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
         (&Method::Post, "/api/prefetch") => {
             let body: PrefetchBody = match read_json_body(&mut request) {
                 Ok(v) => v,
-                Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                Err((code, e)) => {
+                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -953,8 +1082,8 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
         (&Method::Post, "/api/soundcloud/prepare") => {
             let q: SoundCloudPrepareQuery = match read_json_body(&mut request) {
                 Ok(v) => v,
-                Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                Err((code, e)) => {
+                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -1014,7 +1143,41 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
             };
 
             let (bytes, fmt) = match state.soundcloud.download_track_audio(&matched, &state.logger) {
-                Ok(pair) => pair,
+                Ok((raw_bytes, fmt)) => {
+                    if fmt == crate::downloader::AudioFormat::M4a
+                        && crate::mp4_remux::is_fragmented_mp4(&raw_bytes)
+                    {
+                        match crate::mp4_remux::normalize_m4a_bytes(raw_bytes) {
+                            Ok(flat) => (flat, fmt),
+                            Err(err) => {
+                                state.logger.warn(&format!(
+                                    "SoundCloud fMP4 remux failed for sc:{}: {err}",
+                                    matched.sc_id
+                                ));
+                                send_json(
+                                    request,
+                                    200,
+                                    &SoundCloudPrepareResponse {
+                                        matched: true,
+                                        ready: false,
+                                        ym_id: Some(format!("sc_{}", matched.sc_id)),
+                                        local_title: None,
+                                        local_artist: None,
+                                        local_album: None,
+                                        sc_title: Some(matched.title),
+                                        sc_artist: Some(matched.artist),
+                                        saved_to_custom: false,
+                                        error: Some(err.to_string()),
+                                    },
+                                    allowed_origin,
+                                );
+                                return;
+                            }
+                        }
+                    } else {
+                        (raw_bytes, fmt)
+                    }
+                }
                 Err(err) => {
                     state.logger.warn(&format!(
                         "SoundCloud download failed for sc:{}: {err}",
@@ -1142,8 +1305,8 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
         (&Method::Post, "/api/ignore") => {
             let body: IgnoreBody = match read_json_body(&mut request) {
                 Ok(v) => v,
-                Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                Err((code, e)) => {
+                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -1159,8 +1322,8 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
         (&Method::Post, "/api/custom") => {
             let body: CustomBody = match read_json_body(&mut request) {
                 Ok(v) => v,
-                Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                Err((code, e)) => {
+                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -1188,8 +1351,8 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
         (&Method::Post, "/api/record") => {
             let body: RecordBody = match read_json_body(&mut request) {
                 Ok(v) => v,
-                Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                Err((code, e)) => {
+                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -1200,8 +1363,8 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
         (&Method::Post, "/api/log") => {
             let body: LogBody = match read_json_body(&mut request) {
                 Ok(v) => v,
-                Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                Err((code, e)) => {
+                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -1225,8 +1388,8 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
         (&Method::Post, "/api/wave/settings") => {
             let body: WaveSettingsBody = match read_json_body(&mut request) {
                 Ok(v) => v,
-                Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                Err((code, e)) => {
+                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };
@@ -1243,8 +1406,8 @@ fn handle_request(mut request: Request, state: &Arc<AppState>, prefetch_pool: &A
         (&Method::Post, "/api/wave/feedback") => {
             let body: WaveFeedbackBody = match read_json_body(&mut request) {
                 Ok(v) => v,
-                Err(e) => {
-                    send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin);
+                Err((code, e)) => {
+                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
                     return;
                 }
             };

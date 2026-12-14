@@ -125,6 +125,15 @@ fn is_noise_segment(seg_lower: &str) -> bool {
         )
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// Strips `(feat. ...)`, `(ft. ...)`, `(with ...)`, `(prod. ...)`, noise parentheticals,
 /// `; feat. ...` segments inside parentheses, and trailing ` feat. ...` / ` ft. ...` suffixes.
 pub fn strip_feat_and_parens(s: &str) -> String {
@@ -159,12 +168,12 @@ pub fn strip_feat_and_parens(s: &str) -> String {
         i += 1;
     }
 
-    let lower = result.to_lowercase();
-    for marker in [" feat. ", " feat ", " ft. ", " ft ", " featuring "] {
-        if let Some(idx) = lower.find(marker) {
-            result.truncate(idx);
-            break;
-        }
+    let earliest = [" feat. ", " feat ", " ft. ", " ft ", " featuring "]
+        .iter()
+        .filter_map(|marker| find_ascii_case_insensitive(&result, marker))
+        .min();
+    if let Some(idx) = earliest {
+        result.truncate(idx);
     }
 
     result.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -241,6 +250,15 @@ pub fn transliterate_cyrillic(s: &str) -> String {
     out
 }
 
+fn has_token_sequence(haystack: &str, needle: &str) -> bool {
+    let h: Vec<&str> = haystack.split_whitespace().collect();
+    let n: Vec<&str> = needle.split_whitespace().collect();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w == n.as_slice())
+}
+
 fn artists_match(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
@@ -248,7 +266,10 @@ fn artists_match(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    if a.chars().count() >= 4 && b.chars().count() >= 4 && (a.contains(b) || b.contains(a)) {
+    if a.chars().count() >= 4
+        && b.chars().count() >= 4
+        && (has_token_sequence(a, b) || has_token_sequence(b, a))
+    {
         return true;
     }
     let ta = transliterate_cyrillic(a);
@@ -391,8 +412,12 @@ impl TrackIndex {
                 }
             }
 
-            if let (Some(sp_d), Some(cand_d)) = (duration_ms, cand.entry.duration_ms) {
+            if let (Some(sp_d), Some(cand_d)) = (duration_ms.filter(|&d| d > 0), cand.entry.duration_ms.filter(|&d| d > 0)) {
                 let diff = sp_d.abs_diff(cand_d);
+                let max_diff = 45_000u64.max(sp_d.min(cand_d).saturating_mul(30) / 100);
+                if diff > max_diff {
+                    continue;
+                }
                 if diff <= 15_000 {
                     // Closer duration yields higher tiebreaker bonus (up to +20).
                     score += 20 - (diff / 1000) as i64;
@@ -550,5 +575,32 @@ mod tests {
 
         let found = index.match_spotify("Тампоны!", &["Артист".to_string()], None, None);
         assert_eq!(found.map(|t| t.ym_id.as_str()), Some("500"));
+    }
+
+    #[test]
+    fn strip_feat_and_parens_handles_unicode_case_length_changes() {
+        assert_eq!(strip_feat_and_parens("GROẞE LIEBE feat. Artist"), "GROẞE LIEBE");
+        assert_eq!(strip_feat_and_parens("İSTANBUL ft. Guest"), "İSTANBUL");
+    }
+
+    #[test]
+    fn artists_match_requires_token_boundaries_and_duration_threshold_rejects_mismatch() {
+        assert!(!artists_match("face", "scarface"));
+        assert!(!artists_match("mark", "markul"));
+        assert!(artists_match("big baby tape", "baby tape"));
+
+        let index = TrackIndex::build(vec![sample_entry(
+            "600",
+            "Same Title",
+            &["Same Artist"],
+            None,
+            Some(180_000),
+        )]);
+        assert!(index
+            .match_spotify("Same Title", &["Same Artist".to_string()], None, Some(300_000))
+            .is_none());
+        assert!(index
+            .match_spotify("Same Title", &["Same Artist".to_string()], None, Some(185_000))
+            .is_some());
     }
 }

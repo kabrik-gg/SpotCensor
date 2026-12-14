@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use chrono::Local;
+use chrono::{Local, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -139,32 +140,140 @@ fn today_string() -> String {
     Local::now().format("%Y-%m-%d").to_string()
 }
 
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LOG_LINE_CHARS: usize = 1000;
+
+/// Builds a process- and sequence-unique temporary path in `dir`.
+pub fn unique_tmp_path(dir: &Path, stem: &str) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let clean_stem: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let base = if clean_stem.is_empty() { "tmp" } else { clean_stem.as_str() };
+    dir.join(format!("{base}.{pid}.{seq}.tmp"))
+}
+
+/// Atomically replaces `dst` with `tmp` (using `MoveFileExW` on Windows).
+pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> Result<(), SpotCensorError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let src_w: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: both `src_w` and `dst_w` are nul-terminated UTF-16 paths.
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(SpotCensorError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, dst)?;
+        Ok(())
+    }
+}
+
+/// Writes `bytes` to a unique temporary file in `tmp_dir`, fsyncs, and atomically replaces `dst`.
+pub fn write_bytes_atomic(tmp_dir: &Path, dst: &Path, bytes: &[u8]) -> Result<(), SpotCensorError> {
+    fs::create_dir_all(tmp_dir)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let stem = dst
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = unique_tmp_path(tmp_dir, stem);
+    let write_res = (|| -> Result<(), SpotCensorError> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        replace_file_atomic(&tmp, dst)
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+/// Loads JSON from `path` (stripping optional UTF-8 BOM), backing up corrupt files instead of silently overwriting them.
+pub fn load_json_with_backup<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<String>) {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (T::default(), None),
+        Err(err) => return (T::default(), Some(format!("read failed: {err}"))),
+    };
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    match serde_json::from_slice(slice) {
+        Ok(val) => (val, None),
+        Err(err) => {
+            let ts = Utc::now().timestamp();
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("data.json");
+            let backup = path.with_file_name(format!("{file_name}.corrupt.{ts}"));
+            let _ = fs::copy(path, &backup);
+            (
+                T::default(),
+                Some(format!("parse failed (backed up to {}): {err}", backup.display())),
+            )
+        }
+    }
+}
+
 /// Loads JSON from `path`, returning `T::default()` if the file is missing or unreadable.
 pub fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => T::default(),
-    }
+    load_json_with_backup(path).0
 }
 
 /// Writes `value` as formatted JSON to a temporary file and atomically renames it over `path`.
 pub fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), SpotCensorError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_path = path.with_extension("json.tmp");
+    let tmp_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let data = serde_json::to_vec_pretty(value)?;
-    fs::write(&tmp_path, data)?;
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        // Fallback for Windows when target exists and rename hits transient sharing/replace behavior.
-        if path.exists() {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp_path, path)?;
-        } else {
-            return Err(SpotCensorError::Io(err));
+    write_bytes_atomic(tmp_dir, path, &data)
+}
+
+fn rotate_log_if_needed(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let backup = path.with_extension("log.1");
+            let _ = replace_file_atomic(path, &backup);
         }
     }
-    Ok(())
+}
+
+fn sanitize_log_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
 }
 
 /// Thread-safe append logger writing to `spotcensor.log`.
@@ -176,25 +285,24 @@ pub struct Logger {
 impl Logger {
     /// Creates a new logger targeting `path` and rotates if oversized (>2 MB).
     pub fn new(path: PathBuf) -> Self {
-        if let Ok(meta) = fs::metadata(&path) {
-            if meta.len() > 2 * 1024 * 1024 {
-                let _ = fs::write(&path, b"");
-            }
-        }
+        rotate_log_if_needed(&path);
         Self {
             path,
             mu: Mutex::new(()),
         }
     }
 
-    /// Appends a timestamped log line.
+    /// Appends a timestamped log line with control-char sanitization and runtime rotation.
     pub fn log(&self, level: &str, msg: &str) {
         let Ok(_guard) = self.mu.lock() else {
             return;
         };
+        rotate_log_if_needed(&self.path);
+        let safe_level = sanitize_log_text(level, 16);
+        let safe_msg = sanitize_log_text(msg, MAX_LOG_LINE_CHARS);
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
-            let _ = writeln!(f, "[{ts}] [{level}] {msg}");
+            let _ = writeln!(f, "[{ts}] [{safe_level}] {safe_msg}");
         }
     }
 
@@ -208,5 +316,55 @@ impl Logger {
 
     pub fn error(&self, msg: &str) {
         self.log("ERROR", msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_bytes_atomic_and_load_with_backup_handle_bom_and_corruption() {
+        let dir = std::env::temp_dir().join(format!("spotcensor_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let target = dir.join("wave.json");
+        write_bytes_atomic(&dir, &target, b"\xEF\xBB\xBF{\"enabled\":false}").expect("write bom");
+        let (loaded, err): (Settings, _) = load_json_with_backup(&target);
+        assert!(!loaded.enabled);
+        assert!(err.is_none());
+
+        fs::write(&target, b"{not valid json").expect("write corrupt");
+        let (fallback, warn): (Settings, _) = load_json_with_backup(&target);
+        assert!(fallback.enabled);
+        assert!(warn.is_some());
+        let has_backup = fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_backup);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logger_sanitizes_control_chars_and_rotates_oversized_file() {
+        let dir = std::env::temp_dir().join(format!("spotcensor_log_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        let log_path = dir.join("spotcensor.log");
+
+        fs::write(&log_path, vec![b'x'; (MAX_LOG_BYTES + 32) as usize]).expect("seed big log");
+        let logger = Logger::new(log_path.clone());
+        logger.info("line1\r\nFAKE\tENTRY");
+
+        let backup = log_path.with_extension("log.1");
+        assert!(backup.exists());
+        let content = fs::read_to_string(&log_path).expect("read rotated log");
+        assert!(content.contains("line1  FAKE ENTRY"));
+        assert!(!content.contains("FAKE\n"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
