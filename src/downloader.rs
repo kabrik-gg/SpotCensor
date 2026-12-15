@@ -77,12 +77,52 @@ impl Drop for ForegroundGuard<'_> {
 
 const HOST_PENALTY_TTL: Duration = Duration::from_secs(10 * 60);
 const INVALID_TRACK_TTL: Duration = Duration::from_secs(5 * 60);
-const HEDGE_DELAY: Duration = Duration::from_millis(1800);
-const MAX_ATTEMPT_DURATION_FG: Duration = Duration::from_secs(20);
-const MAX_ATTEMPT_DURATION_BG: Duration = Duration::from_secs(25);
+const HEDGE_DELAY: Duration = Duration::from_millis(1500);
+const MAX_ATTEMPT_DURATION_FG: Duration = Duration::from_secs(15);
+const MAX_ATTEMPT_DURATION_BG: Duration = Duration::from_secs(12);
 
 type MirrorPayload = (Vec<u8>, AudioFormat);
 type MirrorAttemptMsg = (usize, String, Result<MirrorPayload, SpotCensorError>);
+type TrackPreemptionMap = Arc<Mutex<HashMap<String, usize>>>;
+
+struct TrackForegroundGuard {
+    map: TrackPreemptionMap,
+    ym_id: String,
+}
+
+impl TrackForegroundGuard {
+    fn enter(map: &TrackPreemptionMap, ym_id: &str) -> Self {
+        if let Ok(mut guard) = map.lock() {
+            *guard.entry(ym_id.to_string()).or_insert(0) += 1;
+        }
+        Self {
+            map: Arc::clone(map),
+            ym_id: ym_id.to_string(),
+        }
+    }
+}
+
+impl Drop for TrackForegroundGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            if let Some(count) = guard.get_mut(&self.ym_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    guard.remove(&self.ym_id);
+                }
+            }
+        }
+    }
+}
+
+fn is_track_preempted(preempt: &Option<(TrackPreemptionMap, String)>) -> bool {
+    let Some((map, ym_id)) = preempt else {
+        return false;
+    };
+    map.lock()
+        .ok()
+        .is_some_and(|guard| guard.get(ym_id).copied().unwrap_or(0) > 0)
+}
 
 #[derive(Debug, Default, Clone)]
 struct HostPenalty {
@@ -95,6 +135,7 @@ struct DownloadCtx {
     agent: ureq::Agent,
     cancel: Option<Arc<AtomicBool>>,
     yield_counter: Option<Arc<AtomicUsize>>,
+    preempt_track: Option<(TrackPreemptionMap, String)>,
     deadline: Option<Instant>,
 }
 
@@ -103,6 +144,7 @@ impl DownloadCtx {
         self.cancel
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Relaxed))
+            || is_track_preempted(&self.preempt_track)
     }
 
     fn check_deadline(&self) -> Result<(), SpotCensorError> {
@@ -122,11 +164,14 @@ impl DownloadCtx {
     }
 
     fn yield_to_foreground(&self) -> Result<(), SpotCensorError> {
+        if self.is_cancelled() {
+            return Err(SpotCensorError::Http("download cancelled".to_string()));
+        }
         let Some(counter) = self.yield_counter.as_ref() else {
             return Ok(());
         };
         let mut waited_ms = 0u64;
-        while counter.load(Ordering::SeqCst) > 0 && waited_ms < 15_000 {
+        while counter.load(Ordering::SeqCst) > 0 && waited_ms < 3_000 {
             if self.is_cancelled() {
                 return Err(SpotCensorError::Http("download cancelled".to_string()));
             }
@@ -148,6 +193,7 @@ pub struct Downloader {
     failed_invalid: Mutex<HashMap<String, Instant>>,
     agent: ureq::Agent,
     active_foreground: Arc<AtomicUsize>,
+    foreground_tracks: TrackPreemptionMap,
 }
 
 impl Downloader {
@@ -164,6 +210,7 @@ impl Downloader {
             failed_invalid: Mutex::new(HashMap::new()),
             agent,
             active_foreground: Arc::new(AtomicUsize::new(0)),
+            foreground_tracks: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -491,6 +538,11 @@ impl Downloader {
         logger: &Logger,
         is_foreground: bool,
     ) -> Result<PreparedTrack, SpotCensorError> {
+        let _track_fg = if is_foreground {
+            Some(TrackForegroundGuard::enter(&self.foreground_tracks, &entry.ym_id))
+        } else {
+            None
+        };
         let track_lock = self.lock_for_track(&entry.ym_id);
         let _guard = match track_lock.lock() {
             Ok(g) => g,
@@ -576,6 +628,7 @@ impl Downloader {
                         agent: self.agent.clone(),
                         cancel: Some(cancel_flag),
                         yield_counter: None,
+                        preempt_track: None,
                         deadline: Some(Instant::now() + MAX_ATTEMPT_DURATION_FG),
                     };
                     std::thread::spawn(move || {
@@ -587,6 +640,7 @@ impl Downloader {
                 tested_indices.insert(idx0);
                 spawn_mirror(idx0, ordered[idx0].clone(), Arc::clone(&cancel), tx.clone());
 
+                let mut pending_replies = 0usize;
                 match rx.recv_timeout(HEDGE_DELAY) {
                     Ok((_idx, win_url, Ok((bytes, fmt)))) => {
                         cancel.store(true, Ordering::Relaxed);
@@ -603,58 +657,67 @@ impl Downloader {
                             &mut invalid_blobs,
                             logger,
                         ));
+                        let blob1 = canonical_blob_key(&ordered[idx1]);
+                        let skip1 = blob1.as_ref().is_some_and(|k| invalid_blobs.contains(k));
+                        if !skip1 {
+                            tested_indices.insert(idx1);
+                            spawn_mirror(idx1, ordered[idx1].clone(), Arc::clone(&cancel), tx);
+                            pending_replies = 1;
+                        }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         let blob1 = canonical_blob_key(&ordered[idx1]);
                         let skip1 = blob1.as_ref().is_some_and(|k| invalid_blobs.contains(k));
-                        let expected_replies = if skip1 {
+                        pending_replies = if skip1 {
                             1usize
                         } else {
                             tested_indices.insert(idx1);
                             spawn_mirror(idx1, ordered[idx1].clone(), Arc::clone(&cancel), tx);
                             2usize
                         };
-
-                        let hedge_deadline = Instant::now() + MAX_ATTEMPT_DURATION_FG;
-                        for _ in 0..expected_replies {
-                            let rem = hedge_deadline.saturating_duration_since(Instant::now());
-                            if rem.is_zero() {
-                                cancel.store(true, Ordering::Relaxed);
-                                last_err = Some(SpotCensorError::Http(
-                                    "hedged download timed out".to_string(),
-                                ));
-                                break;
-                            }
-                            if let Ok((idx, url, res)) = rx.recv_timeout(rem) {
-                                match res {
-                                    Ok((bytes, fmt)) => {
-                                        cancel.store(true, Ordering::Relaxed);
-                                        self.record_url_success(&url);
-                                        downloaded = Some((url, bytes, fmt));
-                                        break;
-                                    }
-                                    Err(err) => {
-                                        last_err = Some(self.handle_mirror_failure(
-                                            idx,
-                                            total_candidates,
-                                            &url,
-                                            err,
-                                            &entry.ym_id,
-                                            &mut invalid_blobs,
-                                            logger,
-                                        ));
-                                    }
-                                }
-                            } else {
-                                cancel.store(true, Ordering::Relaxed);
-                                last_err = Some(SpotCensorError::Http(
-                                    "hedged download timed out".to_string(),
-                                ));
-                                break;
-                            }
-                        }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                }
+
+                if downloaded.is_none() && pending_replies > 0 {
+                    let hedge_deadline = Instant::now() + MAX_ATTEMPT_DURATION_FG;
+                    for _ in 0..pending_replies {
+                        let rem = hedge_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            cancel.store(true, Ordering::Relaxed);
+                            last_err = Some(SpotCensorError::Http(
+                                "hedged download timed out".to_string(),
+                            ));
+                            break;
+                        }
+                        if let Ok((idx, url, res)) = rx.recv_timeout(rem) {
+                            match res {
+                                Ok((bytes, fmt)) => {
+                                    cancel.store(true, Ordering::Relaxed);
+                                    self.record_url_success(&url);
+                                    downloaded = Some((url, bytes, fmt));
+                                    break;
+                                }
+                                Err(err) => {
+                                    last_err = Some(self.handle_mirror_failure(
+                                        idx,
+                                        total_candidates,
+                                        &url,
+                                        err,
+                                        &entry.ym_id,
+                                        &mut invalid_blobs,
+                                        logger,
+                                    ));
+                                }
+                            }
+                        } else {
+                            cancel.store(true, Ordering::Relaxed);
+                            last_err = Some(SpotCensorError::Http(
+                                "hedged download timed out".to_string(),
+                            ));
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -664,8 +727,12 @@ impl Downloader {
                 } else {
                     MAX_ATTEMPT_DURATION_BG
                 };
+                let max_seq_idx = if is_foreground { total_candidates } else { 2 };
 
                 for (idx, url) in ordered.iter().enumerate() {
+                    if idx >= max_seq_idx {
+                        break;
+                    }
                     if tested_indices.contains(&idx) {
                         continue;
                     }
@@ -681,6 +748,11 @@ impl Downloader {
                         } else {
                             Some(Arc::clone(&self.active_foreground))
                         },
+                        preempt_track: if is_foreground {
+                            None
+                        } else {
+                            Some((Arc::clone(&self.foreground_tracks), entry.ym_id.clone()))
+                        },
                         deadline: Some(Instant::now() + attempt_budget),
                     };
                     match download_bytes_fast_ctx(&seq_ctx, url, 64 * 1024 * 1024) {
@@ -690,6 +762,9 @@ impl Downloader {
                             break;
                         }
                         Err(err) => {
+                            if !is_foreground && seq_ctx.is_cancelled() {
+                                return Err(err);
+                            }
                             last_err = Some(self.handle_mirror_failure(
                                 idx,
                                 total_candidates,
@@ -1763,5 +1838,33 @@ mod tests {
         assert!(!paths.staging_dir.join("stale.tmp").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn track_foreground_guard_preempts_background_and_clears_on_drop() {
+        let map: TrackPreemptionMap = Arc::new(Mutex::new(HashMap::new()));
+        let preempt = Some((Arc::clone(&map), "137300019".to_string()));
+        let ctx = DownloadCtx {
+            agent: ureq::agent(),
+            cancel: None,
+            yield_counter: None,
+            preempt_track: preempt,
+            deadline: None,
+        };
+        assert!(!ctx.is_cancelled());
+
+        {
+            let _g1 = TrackForegroundGuard::enter(&map, "137300019");
+            assert!(ctx.is_cancelled());
+            assert!(matches!(ctx.yield_to_foreground(), Err(SpotCensorError::Http(_))));
+            {
+                let _g2 = TrackForegroundGuard::enter(&map, "137300019");
+                assert!(ctx.is_cancelled());
+            }
+            assert!(ctx.is_cancelled());
+        }
+
+        assert!(!ctx.is_cancelled());
+        assert!(map.lock().expect("lock").is_empty());
     }
 }

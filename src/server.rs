@@ -320,13 +320,15 @@ impl PrefetchPool {
                         }
                     }
                     Err(err) => {
-                        if let Ok(mut q) = self.inner.lock() {
-                            q.failed_until
-                                .insert(job.entry.ym_id.clone(), Instant::now() + PREFETCH_FAIL_COOLDOWN);
+                        if !err.to_string().contains("cancelled") {
+                            if let Ok(mut q) = self.inner.lock() {
+                                q.failed_until
+                                    .insert(job.entry.ym_id.clone(), Instant::now() + PREFETCH_FAIL_COOLDOWN);
+                            }
+                            state
+                                .logger
+                                .warn(&format!("Prefetch failed for {}: {err}", job.entry.ym_id));
                         }
-                        state
-                            .logger
-                            .warn(&format!("Prefetch failed for {}: {err}", job.entry.ym_id));
                     }
                 }
             }));
