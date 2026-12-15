@@ -1,7 +1,6 @@
 /target/
 SpotCensor.exe
 SpotCensor_Setup_*.exe
-assets/spotcensor.ico
 Build-Installer.ps1
 install.ps1
 uninstall.ps1
