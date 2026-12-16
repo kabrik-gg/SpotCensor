@@ -1343,6 +1343,8 @@
     let unavailableHookInstalled = false;
     let snackbarPatchRetries = 0;
     let snackbarPatchInstalled = false;
+    let realSnackbarInstance = null;
+    let snackbarProtoPatched = false;
 
     const recentRecoveryAttempts = new Map();
     const activeRecoveries = new Map();
@@ -1830,7 +1832,7 @@
         const label = formatTrackLabel({ artist, title });
         if (!label) return;
 
-        const Snackbar = Spicetify.Snackbar;
+        const Snackbar = realSnackbarInstance || Spicetify.Snackbar;
         if (Snackbar && typeof Snackbar.setState === "function" && snackId !== undefined && snackId !== null) {
             try {
                 Snackbar.setState((prev) => {
@@ -2337,13 +2339,17 @@
         recentWindowsUnavailableNotifs.set(toastBody, now);
 
         try {
-            const res = await apiPost("/api/notify", {
-                title: "SpotCensor — Трек недоступен",
-                message: toastBody,
-                warning: false,
-                silent: true,
-            });
+            const res = await Promise.race([
+                apiPost("/api/notify", {
+                    title: "SpotCensor — Трек недоступен",
+                    message: toastBody,
+                    warning: false,
+                    silent: true,
+                }),
+                sleep(2000).then(() => null),
+            ]);
             if (res && res.shown) {
+                extLog("info", `Windows toast shown: ${label || cleanBase}`);
                 return true;
             }
         } catch (_) {}
@@ -2529,11 +2535,8 @@
 
         const candidate = resolveUnavailableTrackCandidate();
         if (!candidate) {
-            if (daemonOnline) {
-                void showUnavailableWindowsToast(snack.message, null);
-                return { suppress: true, snack };
-            }
-            return { suppress: false, snack };
+            void showUnavailableWindowsToast(snack.message, null);
+            return { suppress: true, snack };
         }
 
         const skipRecent =
@@ -2545,51 +2548,28 @@
             }
         }
 
-        if (daemonOnline) {
-            if (candidate.artist || candidate.title) {
-                void showUnavailableWindowsToast(snack.message, candidate);
-            } else if (candidate.uri && candidate.uri.startsWith("spotify:track:")) {
-                void fetchTrackLabelByUri(candidate.uri).then((resolved) => {
-                    void showUnavailableWindowsToast(snack.message, resolved || candidate);
-                });
-            } else {
-                void showUnavailableWindowsToast(snack.message, candidate);
-            }
-            return { suppress: true, snack };
-        }
-
         if (candidate.artist || candidate.title) {
-            const enrichedMsg = appendTrackToUnavailableMessage(snack.message, candidate.artist, candidate.title);
-            markHandledUnavailableMessage(enrichedMsg);
-            const nextSnack = Object.assign({}, snack, { message: enrichedMsg });
-            processedSnackObjects.add(nextSnack);
-            return { suppress: false, snack: nextSnack };
-        }
-
-        if (candidate.uri && candidate.uri.startsWith("spotify:track:")) {
-            const snackId = snack.id;
+            void showUnavailableWindowsToast(snack.message, candidate);
+        } else if (candidate.uri && candidate.uri.startsWith("spotify:track:")) {
             void fetchTrackLabelByUri(candidate.uri).then((resolved) => {
-                if (resolved && (resolved.artist || resolved.title)) {
-                    updateRenderedSnackbarByTextOrId(snackId, resolved.artist, resolved.title);
-                }
+                void showUnavailableWindowsToast(snack.message, resolved || candidate);
             });
+        } else {
+            void showUnavailableWindowsToast(snack.message, candidate);
         }
-        return { suppress: false, snack };
+        return { suppress: true, snack };
     }
 
-    function installSnackbarPatch() {
-        const Snackbar = Spicetify.Snackbar;
-        if (!Snackbar || typeof Snackbar.handleDisplaySnack !== "function") {
-            if (snackbarPatchRetries < 25) {
-                snackbarPatchRetries += 1;
-                setTimeout(installSnackbarPatch, 400);
-            }
-            return;
+    function patchSnackbarInstance(inst) {
+        if (!inst || typeof inst.handleDisplaySnack !== "function") {
+            return false;
         }
-        if (Snackbar.handleDisplaySnack.__scUnavailableWrapped) {
-            return;
+        if (inst.handleDisplaySnack.__scUnavailableWrapped) {
+            realSnackbarInstance = inst;
+            snackbarPatchInstalled = true;
+            return true;
         }
-        const origHandleDisplaySnack = Snackbar.handleDisplaySnack;
+        const origHandleDisplaySnack = inst.handleDisplaySnack;
         const wrappedHandleDisplaySnack = function (nextState) {
             const transformList = (list) => {
                 const out = [];
@@ -2614,8 +2594,126 @@
             return origHandleDisplaySnack.apply(this, arguments);
         };
         wrappedHandleDisplaySnack.__scUnavailableWrapped = true;
-        Snackbar.handleDisplaySnack = wrappedHandleDisplaySnack;
+        inst.handleDisplaySnack = wrappedHandleDisplaySnack;
+        realSnackbarInstance = inst;
         snackbarPatchInstalled = true;
+        extLog("info", "Patched live SnackbarProvider instance");
+        return true;
+    }
+
+    function findAndPatchRealSnackbarViaFiber(ProviderClass) {
+        if (!ProviderClass) return false;
+        const roots = [
+            document.getElementById("main"),
+            document.querySelector(".Root__top-container"),
+            document.body && document.body.firstElementChild,
+        ].filter(Boolean);
+
+        let rootFiber = null;
+        for (const el of roots) {
+            const keys = Object.keys(el);
+            const containerKey = keys.find((k) => k.startsWith("__reactContainer$"));
+            if (containerKey && el[containerKey]) {
+                const val = el[containerKey];
+                rootFiber = val.current || (val._internalRoot && val._internalRoot.current) || val;
+                if (rootFiber) break;
+            }
+            const fiberKey = keys.find((k) => k.startsWith("__reactFiber$"));
+            if (fiberKey && el[fiberKey]) {
+                let f = el[fiberKey];
+                while (f.return) f = f.return;
+                rootFiber = f;
+                break;
+            }
+        }
+        if (!rootFiber) return false;
+
+        let patched = false;
+        const stack = [rootFiber];
+        let visited = 0;
+        while (stack.length > 0 && visited < 6000) {
+            const fiber = stack.pop();
+            if (!fiber) continue;
+            visited += 1;
+            if (fiber.type === ProviderClass && fiber.stateNode) {
+                if (patchSnackbarInstance(fiber.stateNode)) {
+                    patched = true;
+                }
+            }
+            if (fiber.sibling) stack.push(fiber.sibling);
+            if (fiber.child) stack.push(fiber.child);
+        }
+        return patched;
+    }
+
+    function installSnackbarPatch() {
+        const Snackbar = Spicetify.Snackbar;
+        const ProviderClass = Snackbar && Snackbar.SnackbarProvider;
+
+        if (ProviderClass && ProviderClass.prototype && typeof ProviderClass.prototype.render === "function") {
+            if (!ProviderClass.prototype.render.__scUnavailableWrapped) {
+                const origRender = ProviderClass.prototype.render;
+                const wrappedRender = function () {
+                    patchSnackbarInstance(this);
+                    const prevState = this.state;
+                    const snacks = prevState && Array.isArray(prevState.snacks) ? prevState.snacks : null;
+                    if (!snacks || snacks.length === 0) {
+                        return origRender.apply(this, arguments);
+                    }
+                    const suppressedIds = [];
+                    const keptSnacks = [];
+                    for (const snack of snacks) {
+                        try {
+                            const res = processSnackItemForUnavailableTrack(snack);
+                            if (res.suppress) {
+                                if (snack && snack.id !== undefined && snack.id !== null) {
+                                    suppressedIds.push(snack.id);
+                                }
+                            } else {
+                                keptSnacks.push(res.snack);
+                            }
+                        } catch (_) {
+                            keptSnacks.push(snack);
+                        }
+                    }
+                    if (suppressedIds.length > 0) {
+                        const inst = this;
+                        const idSet = new Set(suppressedIds);
+                        queueMicrotask(() => {
+                            try {
+                                if (typeof inst.setState === "function") {
+                                    inst.setState((s) => {
+                                        if (!s || !Array.isArray(s.snacks)) return null;
+                                        const next = s.snacks.filter((x) => !x || !idSet.has(x.id));
+                                        return next.length === s.snacks.length ? null : { snacks: next };
+                                    });
+                                }
+                            } catch (_) {}
+                        });
+                        this.state = Object.assign({}, prevState, { snacks: keptSnacks });
+                        try {
+                            return origRender.apply(this, arguments);
+                        } finally {
+                            this.state = prevState;
+                        }
+                    }
+                    return origRender.apply(this, arguments);
+                };
+                wrappedRender.__scUnavailableWrapped = true;
+                ProviderClass.prototype.render = wrappedRender;
+            }
+            snackbarProtoPatched = true;
+            findAndPatchRealSnackbarViaFiber(ProviderClass);
+        }
+
+        if (Snackbar && typeof Snackbar.handleDisplaySnack === "function") {
+            patchSnackbarInstance(Snackbar);
+        }
+
+        if (!snackbarProtoPatched && snackbarPatchRetries < 30) {
+            snackbarPatchRetries += 1;
+            setTimeout(installSnackbarPatch, 400);
+        }
     }
 
     function handleDomSnackbarElement(el) {
@@ -2627,39 +2725,16 @@
         const rawMsg = textNodes[0] && textNodes[0].nodeValue ? textNodes[0].nodeValue : "";
         const candidate = resolveUnavailableTrackCandidate();
 
-        if (daemonOnline) {
-            el.style.display = "none";
-            markHandledUnavailableMessage(rawMsg);
-            if (candidate && (candidate.artist || candidate.title)) {
-                void showUnavailableWindowsToast(rawMsg, candidate);
-            } else if (candidate && candidate.uri && candidate.uri.startsWith("spotify:track:")) {
-                void fetchTrackLabelByUri(candidate.uri).then((resolved) => {
-                    void showUnavailableWindowsToast(rawMsg, resolved || candidate);
-                });
-            } else {
-                void showUnavailableWindowsToast(rawMsg, candidate);
-            }
-            return;
-        }
-
-        if (!candidate) return;
-
-        if (candidate.artist || candidate.title) {
-            for (const tn of textNodes) {
-                tn.nodeValue = appendTrackToUnavailableMessage(tn.nodeValue, candidate.artist, candidate.title);
-                markHandledUnavailableMessage(tn.nodeValue);
-            }
-            return;
-        }
-
-        if (candidate.uri && candidate.uri.startsWith("spotify:track:")) {
+        el.style.display = "none";
+        markHandledUnavailableMessage(rawMsg);
+        if (candidate && (candidate.artist || candidate.title)) {
+            void showUnavailableWindowsToast(rawMsg, candidate);
+        } else if (candidate && candidate.uri && candidate.uri.startsWith("spotify:track:")) {
             void fetchTrackLabelByUri(candidate.uri).then((resolved) => {
-                if (!resolved || (!resolved.artist && !resolved.title)) return;
-                for (const tn of findUnavailableSnackbarTextNodes(el)) {
-                    tn.nodeValue = appendTrackToUnavailableMessage(tn.nodeValue, resolved.artist, resolved.title);
-                    markHandledUnavailableMessage(tn.nodeValue);
-                }
+                void showUnavailableWindowsToast(rawMsg, resolved || candidate);
             });
+        } else {
+            void showUnavailableWindowsToast(rawMsg, candidate);
         }
     }
 
@@ -2674,11 +2749,12 @@
                 cls.includes("notistack") ||
                 cls.includes("Snackbar") ||
                 id.includes("snackbar") ||
-                role === "alert"
+                role === "alert" ||
+                (typeof el.querySelector === "function" && Boolean(el.querySelector('[role="alert"]')))
             );
         };
         const observer = new MutationObserver((mutations) => {
-            if (snackbarPatchInstalled) return;
+            if (snackbarPatchInstalled && snackbarProtoPatched) return;
             for (const m of mutations) {
                 for (const node of m.addedNodes) {
                     if (!node || node.nodeType !== 1 || !looksLikeSnackbarRoot(node)) continue;

@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
 use windows_sys::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND,
-    NIIF_USER, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+    NIIF_NOSOUND, NIIF_USER, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -396,7 +396,13 @@ fn notify_icon(hwnd: HWND, msg: u32, icon: HICON, tooltip: &str) {
     }
 }
 
-fn show_balloon(hwnd: HWND, icon: HICON, title: &str, body: &str, warning: bool, silent: bool) {
+fn show_balloon_with_flags(
+    hwnd: HWND,
+    icon: HICON,
+    title: &str,
+    body: &str,
+    info_flags: u32,
+) -> bool {
     // SAFETY: zeroed `NOTIFYICONDATAW` initialized with exact struct size.
     let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -405,14 +411,28 @@ fn show_balloon(hwnd: HWND, icon: HICON, title: &str, body: &str, warning: bool,
     nid.uFlags = NIF_ICON | NIF_INFO;
     nid.hIcon = icon;
     nid.hBalloonIcon = icon;
-    nid.dwInfoFlags = (if warning { NIIF_WARNING } else { NIIF_USER })
-        | if silent { NIIF_NOSOUND } else { 0 };
+    nid.dwInfoFlags = info_flags;
     copy_wide_fixed(title, &mut nid.szInfoTitle);
     copy_wide_fixed(body, &mut nid.szInfo);
     // SAFETY: `nid` points to valid initialized struct for `Shell_NotifyIconW`.
-    unsafe {
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 }
+}
+
+fn show_balloon(
+    hwnd: HWND,
+    icon: HICON,
+    title: &str,
+    body: &str,
+    warning: bool,
+    silent: bool,
+) -> bool {
+    let silent_flag = if silent { NIIF_NOSOUND } else { 0 };
+    let primary_flags = (if warning { NIIF_WARNING } else { NIIF_USER }) | silent_flag;
+    if show_balloon_with_flags(hwnd, icon, title, body, primary_flags) {
+        return true;
     }
+    let fallback_flags = (if warning { NIIF_WARNING } else { NIIF_INFO }) | silent_flag;
+    show_balloon_with_flags(hwnd, icon, title, body, fallback_flags)
 }
 
 fn is_spicetify_patch_missing() -> bool {
@@ -763,23 +783,26 @@ unsafe fn tray_wnd_proc_inner(
                     guard.as_mut().and_then(ToastQueue::take_latest)
                 };
                 if let Some(toast) = maybe_toast {
-                    let icon = {
+                    let (icon, logger) = {
                         // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
                         let ctx = unsafe { &*ptr };
-                        if ctx.last_enabled.get() {
+                        let icon = if ctx.last_enabled.get() {
                             ctx.icon_active
                         } else {
                             ctx.icon_paused
-                        }
+                        };
+                        (icon, &ctx.state.logger)
                     };
-                    show_balloon(
+                    if !show_balloon(
                         hwnd,
                         icon,
                         &toast.title,
                         &toast.body,
                         toast.warning,
                         toast.silent,
-                    );
+                    ) {
+                        logger.warn("Shell_NotifyIconW failed to display Windows toast notification.");
+                    }
                 }
             }
             0
