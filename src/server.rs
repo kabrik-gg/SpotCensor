@@ -194,6 +194,23 @@ struct SoundCloudPrepareResponse {
     error: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotifyBody {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    warning: bool,
+    #[serde(default = "default_true")]
+    silent: bool,
+}
+
 const PREFETCH_WORKERS: usize = 1;
 const PREFETCH_MAX_QUEUE: usize = 24;
 const PREFETCH_FAIL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
@@ -1380,6 +1397,37 @@ fn handle_request(
                 }
             }
             send_json(request, 200, &serde_json::json!({ "ok": true }), allowed_origin);
+        }
+
+        (&Method::Post, "/api/notify") => {
+            let body: NotifyBody = match read_json_body(&mut request) {
+                Ok(v) => v,
+                Err((code, e)) => {
+                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
+                    return;
+                }
+            };
+            if body.message.trim().is_empty() {
+                send_json(
+                    request,
+                    400,
+                    &serde_json::json!({ "error": "empty message" }),
+                    allowed_origin,
+                );
+                return;
+            }
+            let shown = crate::tray::show_windows_notification(
+                &body.title,
+                &body.message,
+                body.warning,
+                body.silent,
+            );
+            send_json(
+                request,
+                200,
+                &serde_json::json!({ "ok": true, "shown": shown }),
+                allowed_origin,
+            );
         }
 
         (&Method::Get, "/api/wave/state") => {

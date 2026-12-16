@@ -1351,12 +1351,14 @@
     const relinkBlacklist = new Map();
     const resolvedExplicitUris = new Map();
     const handledUnavailableMessages = new Map();
+    const recentWindowsUnavailableNotifs = new Map();
     const processedSnackObjects = new WeakSet();
     const RECOVERY_COOLDOWN_MS = 8000;
     const SC_AUTO_MISS_TTL_MS = 60 * 60 * 1000;
     const RELINK_BLACKLIST_TTL_MS = 10 * 60 * 1000;
     const RESOLVED_EXPLICIT_TTL_MS = 30 * 60 * 1000;
     const HANDLED_SNACK_TTL_MS = 10 * 1000;
+    const WINDOWS_UNAVAILABLE_DEDUP_MS = 4000;
     const NON_ORIGINAL_TITLE_RE = /(remix|sped up|slowed|karaoke|instrumental|cover|tribute|\blive\b|acoustic|nightcore|8d)/i;
     let unavailableRecoveryOpId = 0;
     let lastLocalFailureAt = 0;
@@ -2301,7 +2303,7 @@
         return key && key !== "|" ? key : "";
     }
 
-    function showDeferredUnavailableToast(baseMessage, candidate) {
+    function enqueueFallbackUnavailableSnackbar(baseMessage, candidate) {
         const finalMsg = appendTrackToUnavailableMessage(
             baseMessage,
             candidate && candidate.artist,
@@ -2317,6 +2319,41 @@
         if (typeof Spicetify.showNotification === "function") {
             Spicetify.showNotification(finalMsg, true);
         }
+    }
+
+    async function showUnavailableWindowsToast(baseMessage, candidate) {
+        const cleanBase = String(baseMessage || "Этот трек недоступен.").trim();
+        const label = formatTrackLabel(candidate);
+        const toastBody = label ? `${label}\n${cleanBase}` : cleanBase;
+
+        const now = Date.now();
+        const prevAt = recentWindowsUnavailableNotifs.get(toastBody);
+        if (prevAt && now - prevAt < WINDOWS_UNAVAILABLE_DEDUP_MS) {
+            return true;
+        }
+        if (recentWindowsUnavailableNotifs.size >= 100) {
+            recentWindowsUnavailableNotifs.delete(recentWindowsUnavailableNotifs.keys().next().value);
+        }
+        recentWindowsUnavailableNotifs.set(toastBody, now);
+
+        try {
+            const res = await apiPost("/api/notify", {
+                title: "SpotCensor — Трек недоступен",
+                message: toastBody,
+                warning: false,
+                silent: true,
+            });
+            if (res && res.shown) {
+                return true;
+            }
+        } catch (_) {}
+
+        enqueueFallbackUnavailableSnackbar(baseMessage, candidate);
+        return false;
+    }
+
+    function showDeferredUnavailableToast(baseMessage, candidate) {
+        void showUnavailableWindowsToast(baseMessage, candidate);
     }
 
     async function runUnavailableRecovery(initialCandidate, opId, key) {
@@ -2492,6 +2529,10 @@
 
         const candidate = resolveUnavailableTrackCandidate();
         if (!candidate) {
+            if (daemonOnline) {
+                void showUnavailableWindowsToast(snack.message, null);
+                return { suppress: true, snack };
+            }
             return { suppress: false, snack };
         }
 
@@ -2502,6 +2543,19 @@
             if (decision === "pending" || decision === "suppressed") {
                 return { suppress: true, snack };
             }
+        }
+
+        if (daemonOnline) {
+            if (candidate.artist || candidate.title) {
+                void showUnavailableWindowsToast(snack.message, candidate);
+            } else if (candidate.uri && candidate.uri.startsWith("spotify:track:")) {
+                void fetchTrackLabelByUri(candidate.uri).then((resolved) => {
+                    void showUnavailableWindowsToast(snack.message, resolved || candidate);
+                });
+            } else {
+                void showUnavailableWindowsToast(snack.message, candidate);
+            }
+            return { suppress: true, snack };
         }
 
         if (candidate.artist || candidate.title) {
@@ -2570,7 +2624,24 @@
         if (textNodes.length === 0) return;
 
         el.dataset.scEnriched = "1";
+        const rawMsg = textNodes[0] && textNodes[0].nodeValue ? textNodes[0].nodeValue : "";
         const candidate = resolveUnavailableTrackCandidate();
+
+        if (daemonOnline) {
+            el.style.display = "none";
+            markHandledUnavailableMessage(rawMsg);
+            if (candidate && (candidate.artist || candidate.title)) {
+                void showUnavailableWindowsToast(rawMsg, candidate);
+            } else if (candidate && candidate.uri && candidate.uri.startsWith("spotify:track:")) {
+                void fetchTrackLabelByUri(candidate.uri).then((resolved) => {
+                    void showUnavailableWindowsToast(rawMsg, resolved || candidate);
+                });
+            } else {
+                void showUnavailableWindowsToast(rawMsg, candidate);
+            }
+            return;
+        }
+
         if (!candidate) return;
 
         if (candidate.artist || candidate.title) {

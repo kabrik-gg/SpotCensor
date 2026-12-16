@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs;
 use std::mem::{size_of, zeroed};
@@ -6,9 +7,10 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
@@ -18,8 +20,8 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
 use windows_sys::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
-    NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND,
+    NIIF_USER, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -36,13 +38,126 @@ use crate::state::AppState;
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_PATCH_DONE: u32 = WM_APP + 2;
+const WM_SHOW_TOAST: u32 = WM_APP + 3;
 const TIMER_REFRESH_ID: usize = 1;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "SpotCensor";
+const TOAST_DEDUP_WINDOW: Duration = Duration::from_secs(3);
+const MAX_PENDING_TOASTS: usize = 4;
 
 static REPAIR_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static TOAST_QUEUE: Mutex<Option<ToastQueue>> = Mutex::new(None);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToastNotification {
+    title: String,
+    body: String,
+    warning: bool,
+    silent: bool,
+}
+
+#[derive(Default)]
+struct ToastQueue {
+    pending: VecDeque<ToastNotification>,
+    last_shown: Option<(String, String, Instant)>,
+}
+
+enum ToastPushOutcome {
+    Enqueued,
+    Deduplicated,
+}
+
+impl ToastQueue {
+    fn push(&mut self, toast: ToastNotification, now: Instant) -> ToastPushOutcome {
+        if let Some((ref last_title, ref last_body, shown_at)) = self.last_shown {
+            if last_title == &toast.title
+                && last_body == &toast.body
+                && now.saturating_duration_since(shown_at) < TOAST_DEDUP_WINDOW
+            {
+                return ToastPushOutcome::Deduplicated;
+            }
+        }
+        self.last_shown = Some((toast.title.clone(), toast.body.clone(), now));
+        while self.pending.len() >= MAX_PENDING_TOASTS {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(toast);
+        ToastPushOutcome::Enqueued
+    }
+
+    fn take_latest(&mut self) -> Option<ToastNotification> {
+        let latest = self.pending.pop_back();
+        self.pending.clear();
+        latest
+    }
+}
+
+fn sanitize_toast_title(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(63)
+        .collect();
+    if cleaned.is_empty() {
+        "SpotCensor".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_toast_body(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(255)
+        .collect()
+}
+
+/// Enqueues a native Windows tray toast notification and returns whether it was accepted.
+pub fn show_windows_notification(title: &str, body: &str, warning: bool, silent: bool) -> bool {
+    let clean_body = sanitize_toast_body(body);
+    if clean_body.is_empty() {
+        return false;
+    }
+    let clean_title = sanitize_toast_title(title);
+
+    let raw_hwnd = TRAY_HWND.load(Ordering::Acquire);
+    if raw_hwnd == 0 {
+        return false;
+    }
+
+    let toast = ToastNotification {
+        title: clean_title,
+        body: clean_body,
+        warning,
+        silent,
+    };
+
+    let outcome = {
+        let mut guard = match TOAST_QUEUE.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let queue = guard.get_or_insert_with(ToastQueue::default);
+        queue.push(toast, Instant::now())
+    };
+
+    match outcome {
+        ToastPushOutcome::Deduplicated => true,
+        // SAFETY: `raw_hwnd` is non-zero while the tray window is alive; cleared before destruction.
+        ToastPushOutcome::Enqueued => unsafe { PostMessageW(raw_hwnd as HWND, WM_SHOW_TOAST, 0, 0) != 0 },
+    }
+}
 
 const CMD_STATUS_HEADER: usize = 1000;
 const CMD_TOGGLE_ENABLED: usize = 1001;
@@ -281,7 +396,7 @@ fn notify_icon(hwnd: HWND, msg: u32, icon: HICON, tooltip: &str) {
     }
 }
 
-fn show_balloon(hwnd: HWND, icon: HICON, title: &str, body: &str, warning: bool) {
+fn show_balloon(hwnd: HWND, icon: HICON, title: &str, body: &str, warning: bool, silent: bool) {
     // SAFETY: zeroed `NOTIFYICONDATAW` initialized with exact struct size.
     let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -289,7 +404,9 @@ fn show_balloon(hwnd: HWND, icon: HICON, title: &str, body: &str, warning: bool)
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_INFO;
     nid.hIcon = icon;
-    nid.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO };
+    nid.hBalloonIcon = icon;
+    nid.dwInfoFlags = (if warning { NIIF_WARNING } else { NIIF_USER })
+        | if silent { NIIF_NOSOUND } else { 0 };
     copy_wide_fixed(title, &mut nid.szInfoTitle);
     copy_wide_fixed(body, &mut nid.szInfo);
     // SAFETY: `nid` points to valid initialized struct for `Shell_NotifyIconW`.
@@ -621,6 +738,7 @@ unsafe fn tray_wnd_proc_inner(
                         "SpotCensor",
                         "Патч Spicetify восстановлен. Перезапустите Spotify (Ctrl+Shift+R).",
                         false,
+                        false,
                     );
                 } else {
                     show_balloon(
@@ -629,6 +747,38 @@ unsafe fn tray_wnd_proc_inner(
                         "SpotCensor",
                         "Не удалось восстановить патч Spicetify. Подробности в журнале.",
                         true,
+                        false,
+                    );
+                }
+            }
+            0
+        }
+        WM_SHOW_TOAST => {
+            if !ptr.is_null() {
+                let maybe_toast = {
+                    let mut guard = match TOAST_QUEUE.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    guard.as_mut().and_then(ToastQueue::take_latest)
+                };
+                if let Some(toast) = maybe_toast {
+                    let icon = {
+                        // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
+                        let ctx = unsafe { &*ptr };
+                        if ctx.last_enabled.get() {
+                            ctx.icon_active
+                        } else {
+                            ctx.icon_paused
+                        }
+                    };
+                    show_balloon(
+                        hwnd,
+                        icon,
+                        &toast.title,
+                        &toast.body,
+                        toast.warning,
+                        toast.silent,
                     );
                 }
             }
@@ -706,6 +856,7 @@ unsafe fn tray_wnd_proc_inner(
             0
         }
         WM_DESTROY => {
+            TRAY_HWND.store(0, Ordering::Release);
             // SAFETY: removes tray icon and stops timer before message loop exits.
             unsafe {
                 KillTimer(hwnd, TIMER_REFRESH_ID);
@@ -721,6 +872,7 @@ unsafe fn tray_wnd_proc_inner(
             0
         }
         WM_NCDESTROY => {
+            TRAY_HWND.store(0, Ordering::Release);
             if !ptr.is_null() {
                 // SAFETY: reclaims ownership of `Box<TrayContext>` created in `run_tray_loop`.
                 let ctx = unsafe { Box::from_raw(ptr) };
@@ -809,6 +961,7 @@ pub fn run_tray_loop(state: Arc<AppState>) -> anyhow::Result<()> {
             GetLastError()
         });
     }
+    TRAY_HWND.store(hwnd as isize, Ordering::Release);
 
     let icon_active = build_tray_icon(true);
     let icon_paused = build_tray_icon(false);
@@ -847,6 +1000,7 @@ pub fn run_tray_loop(state: Arc<AppState>) -> anyhow::Result<()> {
             "SpotCensor",
             "Spotify обновился — выберите «Починить патч Spicetify» в меню трея.",
             true,
+            false,
         );
     }
 
@@ -865,4 +1019,51 @@ pub fn run_tray_loop(state: Arc<AppState>) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_toast_title_and_body_strip_controls_and_bound_length() {
+        assert_eq!(sanitize_toast_title(" \x07\n "), "SpotCensor");
+        assert_eq!(sanitize_toast_title("a".repeat(90).as_str()).chars().count(), 63);
+
+        let body = sanitize_toast_body("Artist — Title\r\nЭтот трек\x00 недоступен.\r");
+        assert_eq!(body, "Artist — Title\nЭтот трек недоступен.");
+        assert_eq!(sanitize_toast_body(&"б".repeat(300)).chars().count(), 255);
+    }
+
+    #[test]
+    fn toast_queue_deduplicates_within_window_and_caps_pending() {
+        let mut q = ToastQueue::default();
+        let t0 = Instant::now();
+        let make = |n: usize| ToastNotification {
+            title: "SpotCensor".to_string(),
+            body: format!("Track {n}"),
+            warning: false,
+            silent: true,
+        };
+
+        assert!(matches!(q.push(make(1), t0), ToastPushOutcome::Enqueued));
+        assert!(matches!(
+            q.push(make(1), t0 + Duration::from_secs(1)),
+            ToastPushOutcome::Deduplicated
+        ));
+        assert!(matches!(
+            q.push(make(1), t0 + Duration::from_secs(4)),
+            ToastPushOutcome::Enqueued
+        ));
+
+        for i in 2..=7 {
+            assert!(matches!(
+                q.push(make(i), t0 + Duration::from_secs(5 + i as u64)),
+                ToastPushOutcome::Enqueued
+            ));
+        }
+        assert_eq!(q.pending.len(), MAX_PENDING_TOASTS);
+        assert_eq!(q.take_latest().expect("latest").body, "Track 7");
+        assert!(q.pending.is_empty());
+    }
 }
