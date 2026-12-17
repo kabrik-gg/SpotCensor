@@ -60,7 +60,8 @@ fn has_token_overlap(a: &str, b: &str) -> bool {
     if ta.is_empty() || tb.is_empty() {
         return false;
     }
-    ta.windows(tb.len()).any(|w| w == tb.as_slice()) || tb.windows(ta.len()).any(|w| w == ta.as_slice())
+    ta.windows(tb.len()).any(|w| w == tb.as_slice())
+        || tb.windows(ta.len()).any(|w| w == ta.as_slice())
 }
 
 fn pick_best_lrclib_record<'a>(
@@ -132,7 +133,11 @@ fn pick_best_lrclib_record<'a>(
     best.map(|(_, rec)| rec)
 }
 
-fn write_lrc_atomic(staging_dir: &Path, final_path: &Path, text: &str) -> Result<(), SpotCensorError> {
+fn write_lrc_atomic(
+    staging_dir: &Path,
+    final_path: &Path,
+    text: &str,
+) -> Result<(), SpotCensorError> {
     crate::config::write_bytes_atomic(staging_dir, final_path, text.as_bytes())
 }
 
@@ -140,15 +145,38 @@ fn write_lrc_atomic(staging_dir: &Path, final_path: &Path, text: &str) -> Result
 pub struct LyricsProvider {
     paths: AppPaths,
     agent: ureq::Agent,
+    refresh_after: std::sync::Mutex<Option<std::time::SystemTime>>,
 }
 
 impl LyricsProvider {
     pub fn new(paths: AppPaths) -> Result<Self, SpotCensorError> {
         let agent = crate::db::build_http_agent(25)?;
-        Ok(Self { paths, agent })
+        Ok(Self {
+            paths,
+            agent,
+            refresh_after: Default::default(),
+        })
     }
 
-    /// Loads cached `.lrc` from `%LOCALAPPDATA%\SpotCensor\Lyrics\sc_<ym_id>.lrc`,
+    pub fn refresh(&self) {
+        *self.refresh_after.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::time::SystemTime::now());
+    }
+
+    fn cached(&self, path: &Path) -> Option<String> {
+        let modified = fs::metadata(path).ok()?.modified().ok()?;
+        if self
+            .refresh_after
+            .lock()
+            .ok()?
+            .is_some_and(|t| modified < t)
+        {
+            return None;
+        }
+        fs::read_to_string(path).ok()
+    }
+
+    /// Loads cached `.lrc` from `%LOCALAPPDATA%\SpotCensor\Lyrics\sc_<ym_id>_<url_hash>.lrc`,
     /// or downloads and caches it from `url`.
     pub fn fetch_or_cached(
         &self,
@@ -160,9 +188,15 @@ impl LyricsProvider {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        let final_path = self.paths.lyrics_dir.join(format!("sc_{safe_id}.lrc"));
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        url.hash(&mut hash);
+        let final_path = self
+            .paths
+            .lyrics_dir
+            .join(format!("sc_{safe_id}_{:x}.lrc", hash.finish()));
 
-        let raw_lrc = if let Ok(existing) = fs::read_to_string(&final_path) {
+        let raw_lrc = if let Some(existing) = self.cached(&final_path) {
             if !existing.trim().is_empty() {
                 existing
             } else {
@@ -191,7 +225,10 @@ impl LyricsProvider {
         duration_ms: Option<u64>,
         logger: &Logger,
     ) -> Option<ParsedLyrics> {
-        let primary_artist = artists.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
+        let primary_artist = artists
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())?;
         let trimmed_title = title.trim();
         if trimmed_title.is_empty() {
             return None;
@@ -203,7 +240,7 @@ impl LyricsProvider {
             .collect();
         let final_path = self.paths.lyrics_dir.join(format!("lrclib_{safe_key}.lrc"));
 
-        if let Ok(existing) = fs::read_to_string(&final_path) {
+        if let Some(existing) = self.cached(&final_path) {
             if !existing.trim().is_empty() {
                 let cleaned = existing.trim_start_matches('\u{feff}').to_string();
                 let (lines, plain_lyrics) = parse_lrc(&cleaned);
@@ -259,7 +296,8 @@ impl LyricsProvider {
                     .unwrap_or_default();
             }
 
-            if let Some(best) = pick_best_lrclib_record(&records, trimmed_title, artists, duration_ms)
+            if let Some(best) =
+                pick_best_lrclib_record(&records, trimmed_title, artists, duration_ms)
             {
                 chosen_text = non_empty_text(best.synced_lyrics.as_deref())
                     .or_else(|| non_empty_text(best.plain_lyrics.as_deref()))
@@ -269,7 +307,7 @@ impl LyricsProvider {
 
         let text = chosen_text?;
         if let Err(err) = write_lrc_atomic(&self.paths.staging_dir, &final_path, &text) {
-            logger.warn(&format!("Failed to cache LRCLIB lyrics: {err}"));
+            logger.warn(crate::private_event!("Failed to cache LRCLIB lyrics: {err}"));
         }
         let cleaned = text.trim_start_matches('\u{feff}').to_string();
         let (lines, plain_lyrics) = parse_lrc(&cleaned);
@@ -284,7 +322,10 @@ impl LyricsProvider {
         let resp = crate::db::safe_get(
             &self.agent,
             url,
-            &[("x-user-agent", concat!("SpotCensor/", env!("CARGO_PKG_VERSION")))],
+            &[(
+                "x-user-agent",
+                concat!("SpotCensor/", env!("CARGO_PKG_VERSION")),
+            )],
         )
         .ok()?;
         if resp.status() != 200 {
@@ -300,9 +341,14 @@ impl LyricsProvider {
         logger: &Logger,
     ) -> Result<String, SpotCensorError> {
         if !crate::db::is_safe_public_http_url(url) {
-            return Err(SpotCensorError::Http("blocked unsafe lyrics URL".to_string()));
+            return Err(SpotCensorError::Http(
+                "blocked unsafe lyrics URL".to_string(),
+            ));
         }
-        logger.info(&format!("Downloading lyrics from {}", crate::db::sanitize_url_for_log(url)));
+        logger.info(crate::private_event!(
+            "Downloading lyrics from {}",
+            crate::db::sanitize_url_for_log(url)
+        ));
         let text = crate::db::safe_get(&self.agent, url, &[])?
             .into_string()
             .map_err(|e| SpotCensorError::Http(e.to_string()))?;
@@ -363,8 +409,8 @@ impl LyricsProvider {
                 "lines": lines_json,
                 "provider": "SpotCensor",
                 "providerDisplayName": provider_name,
-                "language": "ru",
-                "isRtlLanguage": false,
+                "language": "und",
+                "isRtlLanguage": parsed.plain_lyrics.chars().find(|c|c.is_alphabetic()).is_some_and(|c| matches!(c as u32,0x590..=0x8ff)),
                 "isFullscreen": false
             },
             "colors": {
@@ -535,7 +581,8 @@ mod tests {
             plain_lyrics: plain,
             lines,
         };
-        let color = provider.to_spotify_color_lyrics_with_provider(&parsed, "SpotCensor (FkCensorData)");
+        let color =
+            provider.to_spotify_color_lyrics_with_provider(&parsed, "SpotCensor (FkCensorData)");
         assert_eq!(color["lyrics"]["syncType"], "LINE_SYNCED");
         assert_eq!(color["lyrics"]["lines"][0]["startTimeMs"], "26050");
         assert_eq!(
@@ -634,5 +681,32 @@ mod tests {
 
         let (lines, _) = parse_lrc("[offset:+500]\n[00:10.00] line");
         assert_eq!(lines[0].start_time_ms, 9_500);
+    }
+
+    #[test]
+    fn unknown_language_rtl_and_forced_refresh() {
+        let dir = std::env::temp_dir().join(format!("sc-rtl-{}", std::process::id()));
+        let paths = AppPaths::from_base_dir(dir.clone()).unwrap();
+        let path = paths.lyrics_dir.join("sample.lrc");
+        let p = LyricsProvider::new(paths).unwrap();
+        let sample = ParsedLyrics {
+            plain_lyrics: "123 مرحبا".into(),
+            synced_lyrics: String::new(),
+            lines: Vec::new(),
+        };
+        let value = p.to_spotify_color_lyrics_with_provider(&sample, "test");
+        assert_eq!(value["lyrics"]["language"], "und");
+        assert_eq!(value["lyrics"]["isRtlLanguage"], true);
+        fs::write(&path, "old").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+        assert!(p.cached(&path).is_some());
+        p.refresh();
+        assert!(p.cached(&path).is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

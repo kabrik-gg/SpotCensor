@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::fs;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -24,14 +23,14 @@ use windows_sys::Win32::UI::Shell::{
     NIIF_NOSOUND, NIIF_USER, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
-    TranslateMessage, GWLP_USERDATA, HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage,
+    GWLP_USERDATA, HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::state::AppState;
@@ -155,7 +154,9 @@ pub fn show_windows_notification(title: &str, body: &str, warning: bool, silent:
     match outcome {
         ToastPushOutcome::Deduplicated => true,
         // SAFETY: `raw_hwnd` is non-zero while the tray window is alive; cleared before destruction.
-        ToastPushOutcome::Enqueued => unsafe { PostMessageW(raw_hwnd as HWND, WM_SHOW_TOAST, 0, 0) != 0 },
+        ToastPushOutcome::Enqueued => unsafe {
+            PostMessageW(raw_hwnd as HWND, WM_SHOW_TOAST, 0, 0) != 0
+        },
     }
 }
 
@@ -440,13 +441,15 @@ fn is_spicetify_patch_missing() -> bool {
         return false;
     };
     let spotify_exe = appdata.join("Spotify").join("Spotify.exe");
-    let patched_ext = appdata
+    let patched = appdata
         .join("Spotify")
         .join("Apps")
         .join("xpui")
-        .join("extensions")
-        .join("spotcensor.js");
-    spotify_exe.exists() && !patched_ext.exists()
+        .join("extensions");
+    spotify_exe.exists()
+        && ["spotcensor.js", "spotcensor-wave.js"]
+            .iter()
+            .any(|name| !patched.join(name).is_file())
 }
 
 fn find_spicetify_exe(local_app: &std::path::Path, app_data: &std::path::Path) -> Option<PathBuf> {
@@ -495,33 +498,23 @@ fn repair_spicetify_patch(state: Arc<AppState>, hwnd_raw: isize) {
 
 fn run_spicetify_repair(state: &AppState) -> bool {
     let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
-        state.logger.error("Spicetify repair failed: LOCALAPPDATA not set.");
+        state
+            .logger
+            .error("Spicetify repair failed: LOCALAPPDATA not set.");
         return false;
     };
     let Some(app_data) = std::env::var_os("APPDATA").map(PathBuf::from) else {
-        state.logger.error("Spicetify repair failed: APPDATA not set.");
+        state
+            .logger
+            .error("Spicetify repair failed: APPDATA not set.");
         return false;
     };
 
-    if let Some(exe_path) = current_exe_pathbuf() {
-        if let Some(app_dir) = exe_path.parent() {
-            let ext_dir = app_data.join("spicetify").join("Extensions");
-            if let Err(err) = fs::create_dir_all(&ext_dir) {
-                state
-                    .logger
-                    .warn(&format!("Failed to create Spicetify Extensions dir: {err}"));
-            }
-            for ext_name in ["spotcensor.js", "spotcensor-wave.js"] {
-                let ext_src = app_dir.join("extension").join(ext_name);
-                if ext_src.exists() {
-                    if let Err(err) = fs::copy(&ext_src, ext_dir.join(ext_name)) {
-                        state
-                            .logger
-                            .warn(&format!("Failed to copy {ext_name} to Extensions: {err}"));
-                    }
-                }
-            }
-        }
+    if crate::ipc::provision_current_installation(&state.paths).is_err() {
+        state
+            .logger
+            .error("Cannot provision authenticated Spotify extensions.");
+        return false;
     }
 
     let Some(spicetify_exe) = find_spicetify_exe(&local_app, &app_data) else {
@@ -539,16 +532,18 @@ fn run_spicetify_repair(state: &AppState) -> bool {
         {
             Ok(out) if !out.status.success() => {
                 let err = String::from_utf8_lossy(&out.stderr);
-                state.logger.warn(&format!(
+                state.logger.warn(crate::private_event!(
                     "spicetify config extensions {ext_name} exited {}: {}",
                     out.status,
                     err.trim()
                 ));
+                return false;
             }
             Err(err) => {
-                state.logger.warn(&format!(
+                state.logger.warn(crate::private_event!(
                     "Failed to run spicetify config extensions {ext_name}: {err}"
                 ));
+                return false;
             }
             _ => {}
         }
@@ -568,14 +563,14 @@ fn run_spicetify_repair(state: &AppState) -> bool {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
-        Ok(out) if out.status.success() => {
+        Ok(out) if out.status.success() && !is_spicetify_patch_missing() => {
             state.logger.info("Spicetify patch repaired successfully.");
             true
         }
         Ok(out) => {
             let stdout_s = String::from_utf8_lossy(&out.stdout);
             let stderr_s = String::from_utf8_lossy(&out.stderr);
-            state.logger.error(&format!(
+            state.logger.error(crate::private_event!(
                 "spicetify {} failed ({}): stdout=[{}] stderr=[{}]",
                 apply_args.join(" "),
                 out.status,
@@ -585,9 +580,9 @@ fn run_spicetify_repair(state: &AppState) -> bool {
             false
         }
         Err(err) => {
-            state
-                .logger
-                .error(&format!("Failed to launch spicetify.exe: {err}"));
+            state.logger.error(crate::private_event!(
+                "Failed to launch spicetify.exe: {err}"
+            ));
             false
         }
     }
@@ -605,9 +600,8 @@ fn format_cache_limit_label(max_mb: u64) -> String {
 
 fn refresh_tray(hwnd: HWND, ctx: &TrayContext, force: bool) {
     let (enabled, _, tooltip) = build_status_text(&ctx.state);
-    let unchanged = !force
-        && enabled == ctx.last_enabled.get()
-        && *ctx.last_tooltip.borrow() == tooltip;
+    let unchanged =
+        !force && enabled == ctx.last_enabled.get() && *ctx.last_tooltip.borrow() == tooltip;
     if unchanged {
         return;
     }
@@ -638,20 +632,40 @@ fn show_context_menu(hwnd: HWND, state: &AppState) {
         }
 
         let header_w = to_wide(&header);
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, CMD_STATUS_HEADER, header_w.as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING | MF_GRAYED,
+            CMD_STATUS_HEADER,
+            header_w.as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
         let enabled_flag = if enabled { MF_CHECKED } else { MF_UNCHECKED };
         let label_enabled = to_wide("Включено");
-        AppendMenuW(menu, MF_STRING | enabled_flag, CMD_TOGGLE_ENABLED, label_enabled.as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING | enabled_flag,
+            CMD_TOGGLE_ENABLED,
+            label_enabled.as_ptr(),
+        );
 
         let suffix_flag = if tag_suffix { MF_CHECKED } else { MF_UNCHECKED };
         let label_suffix = to_wide("Показывать (*) в названии");
-        AppendMenuW(menu, MF_STRING | suffix_flag, CMD_TOGGLE_TAG_SUFFIX, label_suffix.as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING | suffix_flag,
+            CMD_TOGGLE_TAG_SUFFIX,
+            label_suffix.as_ptr(),
+        );
 
         let quiet_flag = if quiet_mode { MF_CHECKED } else { MF_UNCHECKED };
         let label_quiet = to_wide("Тихий режим (без уведомлений)");
-        AppendMenuW(menu, MF_STRING | quiet_flag, CMD_TOGGLE_QUIET_MODE, label_quiet.as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING | quiet_flag,
+            CMD_TOGGLE_QUIET_MODE,
+            label_quiet.as_ptr(),
+        );
 
         let label_limit = to_wide(&format_cache_limit_label(max_cache_mb));
         AppendMenuW(menu, MF_STRING, CMD_CYCLE_CACHE_LIMIT, label_limit.as_ptr());
@@ -677,7 +691,12 @@ fn show_context_menu(hwnd: HWND, state: &AppState) {
 
         let auto_flag = if autostart { MF_CHECKED } else { MF_UNCHECKED };
         let label_auto = to_wide("Автозапуск с Windows");
-        AppendMenuW(menu, MF_STRING | auto_flag, CMD_TOGGLE_AUTOSTART, label_auto.as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING | auto_flag,
+            CMD_TOGGLE_AUTOSTART,
+            label_auto.as_ptr(),
+        );
 
         let label_clear = to_wide(&format!(
             "Очистить кэш треков ({cached_count} шт., {cached_mb:.0} МБ)"
@@ -717,12 +736,7 @@ unsafe extern "system" fn tray_wnd_proc(
     .unwrap_or(0)
 }
 
-unsafe fn tray_wnd_proc_inner(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe fn tray_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: `GWLP_USERDATA` holds `*mut TrayContext` assigned during window setup until `WM_NCDESTROY`.
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayContext;
 
@@ -801,7 +815,9 @@ unsafe fn tray_wnd_proc_inner(
                         toast.warning,
                         toast.silent,
                     ) {
-                        logger.warn("Shell_NotifyIconW failed to display Windows toast notification.");
+                        logger.warn(
+                            "Shell_NotifyIconW failed to display Windows toast notification.",
+                        );
                     }
                 }
             }
@@ -825,19 +841,47 @@ unsafe fn tray_wnd_proc_inner(
                 let cmd = wparam & 0xFFFF;
                 match cmd {
                     CMD_TOGGLE_ENABLED => {
-                        state.toggle_enabled();
+                        if state.toggle_enabled().is_err() {
+                            show_windows_notification(
+                                "SpotCensor",
+                                "Не удалось сохранить настройки",
+                                true,
+                                false,
+                            );
+                        }
                         // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
                         let ctx = unsafe { &*ptr };
                         refresh_tray(hwnd, ctx, true);
                     }
                     CMD_TOGGLE_TAG_SUFFIX => {
-                        state.toggle_tag_suffix();
+                        if state.toggle_tag_suffix().is_err() {
+                            show_windows_notification(
+                                "SpotCensor",
+                                "Не удалось сохранить настройки",
+                                true,
+                                false,
+                            );
+                        }
                     }
                     CMD_TOGGLE_QUIET_MODE => {
-                        state.toggle_quiet_mode();
+                        if state.toggle_quiet_mode().is_err() {
+                            show_windows_notification(
+                                "SpotCensor",
+                                "Не удалось сохранить настройки",
+                                true,
+                                false,
+                            );
+                        }
                     }
                     CMD_CYCLE_CACHE_LIMIT => {
-                        state.cycle_max_cache_mb();
+                        if state.cycle_max_cache_mb().is_err() {
+                            show_windows_notification(
+                                "SpotCensor",
+                                "Не удалось сохранить настройки",
+                                true,
+                                false,
+                            );
+                        }
                     }
                     CMD_SYNC_NOW => {
                         state.trigger_force_sync();
@@ -865,7 +909,18 @@ unsafe fn tray_wnd_proc_inner(
                         set_autostart(next);
                     }
                     CMD_CLEAR_CACHE => {
-                        let _ = state.downloader.clear_cache(&state.logger);
+                        thread::spawn(move || {
+                            if let Err(e) = state.downloader.clear_cache(&state.logger) {
+                                let _ = e;
+                                state.logger.error("Track cache cleanup failed.");
+                                show_windows_notification(
+                                    "SpotCensor",
+                                    "Не удалось очистить кэш",
+                                    true,
+                                    false,
+                                );
+                            }
+                        });
                     }
                     CMD_EXIT => {
                         // SAFETY: `DestroyWindow` triggers `WM_DESTROY` (removing tray icon) and `WM_NCDESTROY`.
@@ -1051,7 +1106,12 @@ mod tests {
     #[test]
     fn sanitize_toast_title_and_body_strip_controls_and_bound_length() {
         assert_eq!(sanitize_toast_title(" \x07\n "), "SpotCensor");
-        assert_eq!(sanitize_toast_title("a".repeat(90).as_str()).chars().count(), 63);
+        assert_eq!(
+            sanitize_toast_title("a".repeat(90).as_str())
+                .chars()
+                .count(),
+            63
+        );
 
         let body = sanitize_toast_body("Artist — Title\r\nЭтот трек\x00 недоступен.\r");
         assert_eq!(body, "Artist — Title\nЭтот трек недоступен.");

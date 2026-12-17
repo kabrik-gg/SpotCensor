@@ -1,10 +1,11 @@
 /target/
 SpotCensor.exe
 SpotCensor_Setup_*.exe
-Build-Installer.ps1
-install.ps1
-uninstall.ps1
-installer/
+installer/*
+!installer/*.ps1
+!installer/*.iss
+installer/*.exe
+installer/*.zip
 *.log
 *.bak
 *.tmp
@@ -33,3 +34,4 @@ references/
 *.sqlite
 *.db
 logs/
+ipc-key

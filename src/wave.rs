@@ -103,12 +103,24 @@ impl WaveState {
     fn apply_time_decay_for_day(&mut self, today: &str) -> bool {
         match self.last_decay_day.as_deref() {
             Some(prev) if prev == today => return false,
-            Some(_) => {
-                decay_artist_map(&mut self.liked_artists, 0.92);
-                decay_artist_map(&mut self.disliked_artists, 0.92);
+            Some(prev) => {
+                let days = chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d")
+                    .ok()
+                    .zip(chrono::NaiveDate::parse_from_str(prev, "%Y-%m-%d").ok())
+                    .map_or(1, |(now, then)| {
+                        (now - then).num_days().clamp(0, 365) as i32
+                    });
+                if days == 0 {
+                    return false;
+                }
+                for _ in 0..days {
+                    decay_artist_map(&mut self.liked_artists, 0.92);
+                    decay_artist_map(&mut self.disliked_artists, 0.92);
+                }
+                let factor = 0.90_f64.powi(days);
                 for arm in self.channel_stats.values_mut() {
-                    arm.alpha = (2.0 + (arm.alpha - 2.0) * 0.90).clamp(1.0, 60.0);
-                    arm.beta = (2.0 + (arm.beta - 2.0) * 0.90).clamp(1.0, 60.0);
+                    arm.alpha = (2.0 + (arm.alpha - 2.0) * factor).clamp(1.0, 60.0);
+                    arm.beta = (2.0 + (arm.beta - 2.0) * factor).clamp(1.0, 60.0);
                 }
             }
             None => {}
@@ -313,13 +325,28 @@ mod tests {
         let mut state = WaveState::default();
 
         state
-            .record_feedback("completed", Some("spotify:track:a"), Some("Art A"), Some("related"))
+            .record_feedback(
+                "completed",
+                Some("spotify:track:a"),
+                Some("Art A"),
+                Some("related"),
+            )
             .expect("completed must succeed");
         state
-            .record_feedback("replay", Some("spotify:track:a"), Some("Art A"), Some("related"))
+            .record_feedback(
+                "replay",
+                Some("spotify:track:a"),
+                Some("Art A"),
+                Some("related"),
+            )
             .expect("replay must succeed");
         state
-            .record_feedback("hard_skip", Some("spotify:track:b"), Some("Art B"), Some("playlist"))
+            .record_feedback(
+                "hard_skip",
+                Some("spotify:track:b"),
+                Some("Art B"),
+                Some("playlist"),
+            )
             .expect("hard_skip must succeed");
 
         let rel = state.channel_stats.get("related").expect("related arm");
@@ -367,20 +394,47 @@ mod tests {
         assert_eq!(state.character, "mix");
 
         assert!(state
-            .record_feedback("invalid_action", Some("spotify:track:1"), Some("Artist A"), None)
+            .record_feedback(
+                "invalid_action",
+                Some("spotify:track:1"),
+                Some("Artist A"),
+                None
+            )
             .is_err());
         assert!(state.last_decay_day.is_none());
 
         state
-            .record_feedback("dislike", Some("spotify:track:1"), Some("Artist A, Artist B"), None)
+            .record_feedback(
+                "dislike",
+                Some("spotify:track:1"),
+                Some("Artist A, Artist B"),
+                None,
+            )
             .expect("dislike");
         assert_eq!(state.disliked_artists.get("artist a"), Some(&4));
         assert!(!state.disliked_artists.contains_key("artist a artist b"));
 
         state
-            .record_feedback("like", Some("spotify:track:1"), Some("Artist A, Artist C"), None)
+            .record_feedback(
+                "like",
+                Some("spotify:track:1"),
+                Some("Artist A, Artist C"),
+                None,
+            )
             .expect("like");
         assert_eq!(state.disliked_artists.get("artist a"), Some(&2));
         assert_eq!(state.liked_artists.get("artist a"), Some(&4));
+    }
+    #[test]
+    fn calendar_decay_matches_daily_runs() {
+        let mut a = WaveState::default();
+        a.liked_artists.insert("x".into(), 100);
+        a.apply_time_decay_for_day("2026-01-01");
+        let mut b = a.clone();
+        a.apply_time_decay_for_day("2026-01-04");
+        for day in 2..=4 {
+            b.apply_time_decay_for_day(&format!("2026-01-0{day}"));
+        }
+        assert_eq!(a.liked_artists, b.liked_artists);
     }
 }

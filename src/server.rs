@@ -57,13 +57,6 @@ struct RecordBody {
 }
 
 #[derive(Debug, Deserialize)]
-struct LogBody {
-    #[serde(default)]
-    level: String,
-    message: String,
-}
-
-#[derive(Debug, Deserialize)]
 struct WaveSettingsBody {
     #[serde(default)]
     character: Option<String>,
@@ -92,6 +85,7 @@ struct StatusResponse {
     quiet_mode: bool,
     ready: bool,
     syncing: bool,
+    generation: u64,
     db_count: usize,
     resolved_count: usize,
     lyrics_count: usize,
@@ -169,7 +163,10 @@ struct SoundCloudPrepareQuery {
     #[serde(default)]
     duration_ms: Option<u64>,
     #[serde(default)]
-    save_to_custom: Option<bool>,
+    #[serde(alias = "saveToCustom")]
+    save_to_automatic: Option<bool>,
+    #[serde(default)]
+    manual: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -189,7 +186,7 @@ struct SoundCloudPrepareResponse {
     sc_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sc_artist: Option<String>,
-    saved_to_custom: bool,
+    saved_to_automatic: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -211,152 +208,8 @@ struct NotifyBody {
     silent: bool,
 }
 
-const PREFETCH_WORKERS: usize = 1;
-const PREFETCH_MAX_QUEUE: usize = 24;
-const PREFETCH_FAIL_COOLDOWN: Duration = Duration::from_secs(15 * 60);
-
-struct PrefetchJob {
-    entry: TrackEntry,
-    title: String,
-    artists: Vec<String>,
-    album: Option<String>,
-    tag_suffix: bool,
-}
-
-#[derive(Default)]
-struct PrefetchQueue {
-    jobs: VecDeque<PrefetchJob>,
-    queued_ids: HashSet<String>,
-    failed_until: HashMap<String, Instant>,
-}
-
-struct PrefetchPool {
-    inner: Mutex<PrefetchQueue>,
-    notify: Condvar,
-}
-
-impl PrefetchPool {
-    fn spawn(state: Arc<AppState>) -> Arc<Self> {
-        let pool = Arc::new(Self {
-            inner: Mutex::new(PrefetchQueue::default()),
-            notify: Condvar::new(),
-        });
-
-        for _ in 0..PREFETCH_WORKERS {
-            let p = Arc::clone(&pool);
-            let st = Arc::clone(&state);
-            thread::spawn(move || p.worker_loop(&st));
-        }
-
-        pool
-    }
-
-    fn enqueue(&self, job: PrefetchJob) -> bool {
-        let Ok(mut q) = self.inner.lock() else {
-            return false;
-        };
-        let now = Instant::now();
-        q.failed_until.retain(|_, &mut until| until > now);
-        if q.failed_until
-            .get(&job.entry.ym_id)
-            .is_some_and(|&until| until > now)
-        {
-            return false;
-        }
-        if q.jobs.len() >= PREFETCH_MAX_QUEUE || !q.queued_ids.insert(job.entry.ym_id.clone()) {
-            return false;
-        }
-        q.jobs.push_back(job);
-        self.notify.notify_one();
-        true
-    }
-
-    fn worker_loop(&self, state: &AppState) {
-        loop {
-            let job = {
-                let Ok(mut q) = self.inner.lock() else {
-                    return;
-                };
-                while q.jobs.is_empty() {
-                    q = match self.notify.wait(q) {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                }
-                q.jobs.pop_front()
-            };
-
-            let Some(job) = job else {
-                continue;
-            };
-
-            struct QueuedIdGuard<'a> {
-                pool: &'a PrefetchPool,
-                ym_id: String,
-            }
-            impl Drop for QueuedIdGuard<'_> {
-                fn drop(&mut self) {
-                    if let Ok(mut q) = self.pool.inner.lock() {
-                        q.queued_ids.remove(&self.ym_id);
-                    }
-                }
-            }
-            let _queued_guard = QueuedIdGuard {
-                pool: self,
-                ym_id: job.entry.ym_id.clone(),
-            };
-
-            let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Yield bandwidth to active user-triggered downloads (up to 20s).
-                let mut waited_ms = 0u64;
-                while state.downloader.has_active_foreground() && waited_ms < 20_000 {
-                    thread::sleep(Duration::from_millis(50));
-                    waited_ms += 50;
-                }
-
-                let req = TagRequest {
-                    spotify_title: &job.title,
-                    spotify_artists: &job.artists,
-                    spotify_album: job.album.as_deref(),
-                    tag_suffix: job.tag_suffix,
-                };
-                match state.downloader.prepare_background(&job.entry, &req, &state.logger) {
-                    Ok(prep) => {
-                        if let Ok(mut q) = self.inner.lock() {
-                            q.failed_until.remove(&job.entry.ym_id);
-                        }
-                        if !prep.already_cached {
-                            state
-                                .downloader
-                                .enforce_cache_limit(state.max_cache_mb(), &state.logger);
-                        }
-                        if let Some(lrc_url) = job.entry.lyrics_url.as_deref() {
-                            let _ = state
-                                .lyrics
-                                .fetch_or_cached(&job.entry.ym_id, lrc_url, &state.logger);
-                        }
-                    }
-                    Err(err) => {
-                        if !err.to_string().contains("cancelled") {
-                            if let Ok(mut q) = self.inner.lock() {
-                                q.failed_until
-                                    .insert(job.entry.ym_id.clone(), Instant::now() + PREFETCH_FAIL_COOLDOWN);
-                            }
-                            state
-                                .logger
-                                .warn(&format!("Prefetch failed for {}: {err}", job.entry.ym_id));
-                        }
-                    }
-                }
-            }));
-            if run_res.is_err() {
-                state
-                    .logger
-                    .error(&format!("Prefetch worker panicked on {}", job.entry.ym_id));
-            }
-        }
-    }
-}
+mod prefetch;
+use prefetch::{PrefetchJob, PrefetchPool};
 
 /// Starts the local HTTP API server on `127.0.0.1:<port>` using a bounded worker pool.
 pub fn spawn_server(state: Arc<AppState>, port: u16) -> Result<(), String> {
@@ -365,8 +218,12 @@ pub fn spawn_server(state: Arc<AppState>, port: u16) -> Result<(), String> {
 
     let addr = format!("127.0.0.1:{port}");
     let server = Server::http(&addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
-    state.logger.info(&format!("HTTP API listening on http://{addr}"));
+    state
+        .logger
+        .info(crate::private_event!("HTTP API listening on http://{addr}"));
 
+    let session_key =
+        Arc::new(crate::ipc::random_key().map_err(|_| "Cannot initialize local authentication")?);
     let prefetch_pool = PrefetchPool::spawn(Arc::clone(&state));
     let (tx, rx) = mpsc::sync_channel::<Request>(HTTP_QUEUE_CAP);
     let shared_rx = Arc::new(Mutex::new(rx));
@@ -375,6 +232,7 @@ pub fn spawn_server(state: Arc<AppState>, port: u16) -> Result<(), String> {
         let st = Arc::clone(&state);
         let pool = Arc::clone(&prefetch_pool);
         let worker_rx = Arc::clone(&shared_rx);
+        let session_key = Arc::clone(&session_key);
         thread::spawn(move || loop {
             let req = {
                 let Ok(guard) = worker_rx.lock() else {
@@ -385,7 +243,7 @@ pub fn spawn_server(state: Arc<AppState>, port: u16) -> Result<(), String> {
                     Err(_) => return,
                 }
             };
-            handle_request(req, &st, &pool, port);
+            handle_request(req, &st, &pool, port, &session_key);
         });
     }
 
@@ -452,19 +310,12 @@ fn is_allowed_host(request: &Request, port: u16) -> bool {
     first == format!("127.0.0.1:{port}") || first == format!("localhost:{port}")
 }
 
-fn has_client_header(request: &Request) -> bool {
-    request
-        .headers()
-        .iter()
-        .any(|h| h.field.equiv("X-SpotCensor-Client") && h.value.as_str().trim() == "1")
-}
-
-fn sanitize_log_message(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    cleaned.trim().chars().take(500).collect()
+fn has_key(request: &Request, name: &'static str, expected: &str) -> bool {
+    let mut values = request.headers().iter().filter(|h| h.field.equiv(name));
+    let valid = values
+        .next()
+        .is_some_and(|h| crate::ipc::matches_key(expected, h.value.as_str()));
+    valid && values.next().is_none()
 }
 
 fn cors_headers(allowed_origin: Option<&str>) -> Vec<Header> {
@@ -473,7 +324,10 @@ fn cors_headers(allowed_origin: Option<&str>) -> Vec<Header> {
         pairs.push(("Access-Control-Allow-Origin", origin));
         pairs.push(("Vary", "Origin"));
         pairs.push(("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));
-        pairs.push(("Access-Control-Allow-Headers", "Content-Type, X-SpotCensor-Client"));
+        pairs.push((
+            "Access-Control-Allow-Headers",
+            "Content-Type, X-SpotCensor-Key, X-SpotCensor-Session",
+        ));
         pairs.push(("Access-Control-Allow-Private-Network", "true"));
         pairs.push(("Access-Control-Max-Age", "600"));
     }
@@ -483,12 +337,7 @@ fn cors_headers(allowed_origin: Option<&str>) -> Vec<Header> {
         .collect()
 }
 
-fn send_json<T: Serialize>(
-    request: Request,
-    code: u16,
-    payload: &T,
-    allowed_origin: Option<&str>,
-) {
+fn send_json<T: Serialize>(request: Request, code: u16, payload: &T, allowed_origin: Option<&str>) {
     let body = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
     let mut resp = Response::from_string(body).with_status_code(StatusCode(code));
     if let Ok(ct) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
@@ -573,6 +422,7 @@ fn handle_request(
     state: &Arc<AppState>,
     prefetch_pool: &Arc<PrefetchPool>,
     port: u16,
+    session_key: &str,
 ) {
     if !is_allowed_host(&request, port) {
         send_json(
@@ -604,17 +454,38 @@ fn handle_request(
         return;
     }
 
-    if allowed_origin.is_none() && !has_client_header(&request) {
+    let path = request.url().split('?').next().unwrap_or("");
+    if path == "/api/session" && request.method() == &Method::Post {
+        let valid = crate::ipc::installation_key(&state.paths)
+            .ok()
+            .flatten()
+            .is_some_and(|key| has_key(&request, "X-SpotCensor-Key", &key));
+        if valid {
+            send_json(
+                request,
+                200,
+                &serde_json::json!({"session":session_key}),
+                allowed_origin,
+            );
+        } else {
+            send_json(
+                request,
+                403,
+                &serde_json::json!({"error":"invalid installation key"}),
+                allowed_origin,
+            );
+        }
+        return;
+    }
+    if !has_key(&request, "X-SpotCensor-Session", session_key) {
         send_json(
             request,
-            403,
-            &serde_json::json!({ "error": "missing client header" }),
-            None,
+            401,
+            &serde_json::json!({"error":"invalid session"}),
+            allowed_origin,
         );
         return;
     }
-
-    let path = request.url().split('?').next().unwrap_or("");
     match (request.method(), path) {
         (&Method::Get, "/api/status") => {
             let (enabled, sync, today, total) = {
@@ -641,6 +512,7 @@ fn handle_request(
                 quiet_mode: state.is_quiet_mode(),
                 ready: sync.ready,
                 syncing: sync.syncing,
+                generation: sync.generation,
                 db_count: sync.db_count,
                 resolved_count: sync.resolved_count,
                 lyrics_count: sync.lyrics_count,
@@ -662,7 +534,12 @@ fn handle_request(
             let mut q: TrackQuery = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err((code, e)) => {
-                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
+                    send_json(
+                        request,
+                        code,
+                        &serde_json::json!({ "error": e }),
+                        allowed_origin,
+                    );
                     return;
                 }
             };
@@ -676,7 +553,7 @@ fn handle_request(
                         .fetch_or_cached(&entry.ym_id, lrc_url, &state.logger)
                     {
                         Ok(parsed) => {
-                            state.logger.info(&format!(
+                            state.logger.info(crate::private_event!(
                                 "Lyrics HIT: {} - {} -> ym:{}",
                                 q.artists.join(", "),
                                 q.title,
@@ -706,27 +583,29 @@ fn handle_request(
                             return;
                         }
                         Err(err) => {
-                            state.logger.warn(&format!(
+                            state.logger.warn(crate::private_event!(
                                 "Lyrics fetch failed for {} ({}): {err}",
-                                q.title, entry.ym_id
+                                q.title,
+                                entry.ym_id
                             ));
                         }
                     }
                 }
             }
 
-            if !q.title.trim().is_empty() && !q.artists.is_empty() {
-                let cache_key = matched
-                    .as_ref()
-                    .map(|e| e.ym_id.clone())
-                    .unwrap_or_else(|| {
-                        let norm_key = format!(
-                            "{}|{}",
-                            crate::normalize::normalize_text(&q.artists[0]),
-                            crate::normalize::normalize_text(&q.title)
-                        );
-                        fnv1a_64_hex(&norm_key)
-                    });
+            if state.online_fallback_enabled()
+                && !q.title.trim().is_empty()
+                && !q.artists.is_empty()
+            {
+                let cache_key = fnv1a_64_hex(&format!(
+                    "v2|{:?}|{}|{:?}|{}|{:?}|{:?}",
+                    matched.as_ref().map(|e| &e.ym_id),
+                    q.uri,
+                    q.artists,
+                    q.title,
+                    q.album,
+                    q.duration_ms
+                ));
 
                 if let Some(parsed) = state.lyrics.fetch_from_lrclib(
                     &cache_key,
@@ -736,7 +615,7 @@ fn handle_request(
                     q.duration_ms,
                     &state.logger,
                 ) {
-                    state.logger.info(&format!(
+                    state.logger.info(crate::private_event!(
                         "Lyrics HIT (LRCLIB): {} - {}",
                         q.artists.join(", "),
                         q.title
@@ -772,12 +651,17 @@ fn handle_request(
             let q: TrackQuery = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err((code, e)) => {
-                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
+                    send_json(
+                        request,
+                        code,
+                        &serde_json::json!({ "error": e }),
+                        allowed_origin,
+                    );
                     return;
                 }
             };
 
-            let ignored = state.is_ignored(&q.uri);
+            let ignored = !state.is_enabled() || state.is_ignored(&q.uri);
             if ignored {
                 send_json(
                     request,
@@ -825,7 +709,7 @@ fn handle_request(
                             &local_album,
                         )
                     });
-                state.logger.info(&format!(
+                state.logger.info(crate::private_event!(
                     "Match HIT (custom): {artists_str} - {} -> {custom_ym_id}",
                     q.title
                 ));
@@ -848,9 +732,10 @@ fn handle_request(
 
             match find_match(state, &q) {
                 Some(entry) => {
-                    state.logger.info(&format!(
+                    state.logger.info(crate::private_event!(
                         "Match HIT: {artists_str} - {} -> ym:{}",
-                        q.title, entry.ym_id
+                        q.title,
+                        entry.ym_id
                     ));
                     let tag_req = TagRequest {
                         spotify_title: &q.title,
@@ -877,9 +762,10 @@ fn handle_request(
                     );
                 }
                 None => {
-                    state
-                        .logger
-                        .info(&format!("Match MISS: {artists_str} - {}", q.title));
+                    state.logger.info(crate::private_event!(
+                        "Match MISS: {artists_str} - {}",
+                        q.title
+                    ));
                     send_json(
                         request,
                         200,
@@ -902,12 +788,17 @@ fn handle_request(
             let q: TrackQuery = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err((code, e)) => {
-                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
+                    send_json(
+                        request,
+                        code,
+                        &serde_json::json!({ "error": e }),
+                        allowed_origin,
+                    );
                     return;
                 }
             };
 
-            if state.is_ignored(&q.uri) {
+            if !state.is_enabled() || state.is_ignored(&q.uri) {
                 send_json(
                     request,
                     200,
@@ -965,7 +856,7 @@ fn handle_request(
                         );
                     }
                     Err(err) => {
-                        state.logger.error(&format!(
+                        state.logger.error(crate::private_event!(
                             "Custom prepare failed for {}: {err}",
                             q.title
                         ));
@@ -1033,9 +924,10 @@ fn handle_request(
                     );
                 }
                 Err(err) => {
-                    state.logger.error(&format!(
+                    state.logger.error(crate::private_event!(
                         "Prepare failed for {} ({}): {err}",
-                        q.title, entry.ym_id
+                        q.title,
+                        entry.ym_id
                     ));
                     send_json(
                         request,
@@ -1057,18 +949,40 @@ fn handle_request(
         }
 
         (&Method::Post, "/api/prefetch") => {
+            if !state
+                .settings
+                .read()
+                .is_ok_and(|settings| settings.automatic_prefetch)
+            {
+                send_json(
+                    request,
+                    200,
+                    &serde_json::json!({"queued":0,"acceptedIndices":[]}),
+                    allowed_origin,
+                );
+                return;
+            }
             let body: PrefetchBody = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err((code, e)) => {
-                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
+                    send_json(
+                        request,
+                        code,
+                        &serde_json::json!({ "error": e }),
+                        allowed_origin,
+                    );
                     return;
                 }
             };
 
             let tag_suffix = state.settings.read().map_or(true, |s| s.tag_suffix);
-            let mut queued = 0usize;
-            for q in body.tracks.into_iter().take(10) {
-                if state.is_ignored(&q.uri) {
+            let mut accepted = Vec::new();
+            let mut queued = 0;
+            for (i, q) in body.tracks.into_iter().take(10).enumerate() {
+                if !state.is_enabled()
+                    || state.is_ignored(&q.uri)
+                    || state.get_custom_file(&q.uri).is_some()
+                {
                     continue;
                 }
                 let Some(entry) = find_match(state, &q) else {
@@ -1081,10 +995,12 @@ fn handle_request(
                     tag_suffix,
                 };
                 if state.downloader.is_cached(&entry, &tag_req).is_some() {
+                    accepted.push(i);
                     continue;
                 }
 
                 if prefetch_pool.enqueue(PrefetchJob {
+                    uri: q.uri,
                     entry,
                     title: q.title,
                     artists: q.artists,
@@ -1092,22 +1008,72 @@ fn handle_request(
                     tag_suffix,
                 }) {
                     queued += 1;
+                    accepted.push(i);
                 }
             }
 
-            send_json(request, 200, &serde_json::json!({ "queued": queued }), allowed_origin);
+            send_json(
+                request,
+                200,
+                &serde_json::json!({ "queued": queued, "acceptedIndices": accepted }),
+                allowed_origin,
+            );
+        }
+
+        (&Method::Post, "/api/recovery") => {
+            let q: TrackQuery = match read_json_body(&mut request) {
+                Ok(q) => q,
+                Err((code, e)) => {
+                    send_json(
+                        request,
+                        code,
+                        &serde_json::json!({"error":e}),
+                        allowed_origin,
+                    );
+                    return;
+                }
+            };
+            send_json(
+                request,
+                200,
+                &serde_json::json!({"allowed":state.is_enabled() && !state.is_ignored(&q.uri)}),
+                allowed_origin,
+            );
         }
 
         (&Method::Post, "/api/soundcloud/prepare") => {
             let q: SoundCloudPrepareQuery = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err((code, e)) => {
-                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
+                    send_json(
+                        request,
+                        code,
+                        &serde_json::json!({ "error": e }),
+                        allowed_origin,
+                    );
                     return;
                 }
             };
 
             let _fg = state.downloader.begin_foreground();
+            if !state.is_enabled() || state.is_ignored(&q.uri) {
+                send_json(
+                    request,
+                    200,
+                    &serde_json::json!({"ready":false,"ignored":true}),
+                    allowed_origin,
+                );
+                return;
+            }
+            if !q.manual && !state.online_fallback_enabled() {
+                send_json(
+                    request,
+                    200,
+                    &serde_json::json!({"ready":false}),
+                    allowed_origin,
+                );
+                return;
+            }
             let matched = match state.soundcloud.search_best_track(
                 &q.title,
                 &q.artists,
@@ -1128,7 +1094,7 @@ fn handle_request(
                             local_album: None,
                             sc_title: None,
                             sc_artist: None,
-                            saved_to_custom: false,
+                            saved_to_automatic: false,
                             error: Some("not found on SoundCloud".to_string()),
                         },
                         allowed_origin,
@@ -1136,7 +1102,7 @@ fn handle_request(
                     return;
                 }
                 Err(err) => {
-                    state.logger.warn(&format!(
+                    state.logger.warn(crate::private_event!(
                         "SoundCloud search failed for {}: {err}",
                         q.title
                     ));
@@ -1152,7 +1118,7 @@ fn handle_request(
                             local_album: None,
                             sc_title: None,
                             sc_artist: None,
-                            saved_to_custom: false,
+                            saved_to_automatic: false,
                             error: Some(err.to_string()),
                         },
                         allowed_origin,
@@ -1161,7 +1127,10 @@ fn handle_request(
                 }
             };
 
-            let (bytes, fmt) = match state.soundcloud.download_track_audio(&matched, &state.logger) {
+            let (bytes, fmt) = match state
+                .soundcloud
+                .download_track_audio(&matched, &state.logger)
+            {
                 Ok((raw_bytes, fmt)) => {
                     if fmt == crate::downloader::AudioFormat::M4a
                         && crate::mp4_remux::is_fragmented_mp4(&raw_bytes)
@@ -1169,7 +1138,7 @@ fn handle_request(
                         match crate::mp4_remux::normalize_m4a_bytes(raw_bytes) {
                             Ok(flat) => (flat, fmt),
                             Err(err) => {
-                                state.logger.warn(&format!(
+                                state.logger.warn(crate::private_event!(
                                     "SoundCloud fMP4 remux failed for sc:{}: {err}",
                                     matched.sc_id
                                 ));
@@ -1185,7 +1154,7 @@ fn handle_request(
                                         local_album: None,
                                         sc_title: Some(matched.title),
                                         sc_artist: Some(matched.artist),
-                                        saved_to_custom: false,
+                                        saved_to_automatic: false,
                                         error: Some(err.to_string()),
                                     },
                                     allowed_origin,
@@ -1198,7 +1167,7 @@ fn handle_request(
                     }
                 }
                 Err(err) => {
-                    state.logger.warn(&format!(
+                    state.logger.warn(crate::private_event!(
                         "SoundCloud download failed for sc:{}: {err}",
                         matched.sc_id
                     ));
@@ -1214,7 +1183,7 @@ fn handle_request(
                             local_album: None,
                             sc_title: Some(matched.title),
                             sc_artist: Some(matched.artist),
-                            saved_to_custom: false,
+                            saved_to_automatic: false,
                             error: Some(err.to_string()),
                         },
                         allowed_origin,
@@ -1231,12 +1200,22 @@ fn handle_request(
                 tag_suffix,
             };
 
-            let want_custom = q.save_to_custom.unwrap_or(true) && q.uri.starts_with("spotify:track:");
-            let mut saved_to_custom = false;
-            let prep_res = if want_custom {
-                match state.save_custom_audio(&q.uri, &bytes, fmt.extension()) {
+            if !state.is_enabled() || state.is_ignored(&q.uri) {
+                send_json(
+                    request,
+                    200,
+                    &serde_json::json!({"ready":false,"ignored":true}),
+                    allowed_origin,
+                );
+                return;
+            }
+            let persist_automatic =
+                q.save_to_automatic.unwrap_or(true) && q.uri.starts_with("spotify:track:");
+            let mut saved_to_automatic = false;
+            let prep_res = if persist_automatic {
+                match state.save_automatic_audio(&q.uri, &bytes, fmt.extension()) {
                     Ok(custom_path) => {
-                        saved_to_custom = true;
+                        saved_to_automatic = true;
                         let custom_key = custom_track_key(&q.uri);
                         state.downloader.prepare_from_local_file(
                             &custom_key,
@@ -1246,8 +1225,8 @@ fn handle_request(
                         )
                     }
                     Err(err) => {
-                        state.logger.warn(&format!(
-                            "Failed saving SoundCloud audio to Custom: {err}"
+                        state.logger.warn(crate::private_event!(
+                            "Failed saving SoundCloud audio to Automatic: {err}"
                         ));
                         state.downloader.prepare_from_bytes(
                             &format!("sc_{}", matched.sc_id),
@@ -1289,14 +1268,14 @@ fn handle_request(
                             local_album: Some(prep.local_album),
                             sc_title: Some(matched.title),
                             sc_artist: Some(matched.artist),
-                            saved_to_custom,
+                            saved_to_automatic,
                             error: None,
                         },
                         allowed_origin,
                     );
                 }
                 Err(err) => {
-                    state.logger.error(&format!(
+                    state.logger.error(crate::private_event!(
                         "SoundCloud prepare failed for sc:{}: {err}",
                         matched.sc_id
                     ));
@@ -1312,7 +1291,7 @@ fn handle_request(
                             local_album: None,
                             sc_title: Some(matched.title),
                             sc_artist: Some(matched.artist),
-                            saved_to_custom,
+                            saved_to_automatic,
                             error: Some(err.to_string()),
                         },
                         allowed_origin,
@@ -1325,11 +1304,27 @@ fn handle_request(
             let body: IgnoreBody = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err((code, e)) => {
-                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
+                    send_json(
+                        request,
+                        code,
+                        &serde_json::json!({ "error": e }),
+                        allowed_origin,
+                    );
                     return;
                 }
             };
-            let ignored = state.set_ignored(&body.uri, body.ignore);
+            let ignored = match state.set_ignored(&body.uri, body.ignore) {
+                Ok(v) => v,
+                Err(error) => {
+                    send_json(
+                        request,
+                        500,
+                        &serde_json::json!({"error":error}),
+                        allowed_origin,
+                    );
+                    return;
+                }
+            };
             send_json(
                 request,
                 200,
@@ -1342,13 +1337,28 @@ fn handle_request(
             let body: CustomBody = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err((code, e)) => {
-                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
+                    send_json(
+                        request,
+                        code,
+                        &serde_json::json!({ "error": e }),
+                        allowed_origin,
+                    );
                     return;
                 }
             };
             match state.set_custom_file(&body.uri, body.file_name) {
-                Ok(()) => send_json(request, 200, &serde_json::json!({ "ok": true }), allowed_origin),
-                Err(e) => send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin),
+                Ok(()) => send_json(
+                    request,
+                    200,
+                    &serde_json::json!({ "ok": true }),
+                    allowed_origin,
+                ),
+                Err(e) => send_json(
+                    request,
+                    400,
+                    &serde_json::json!({ "error": e }),
+                    allowed_origin,
+                ),
             }
         }
 
@@ -1363,47 +1373,58 @@ fn handle_request(
         }
 
         (&Method::Post, "/api/toggle") => {
-            let enabled = state.toggle_enabled();
-            send_json(request, 200, &serde_json::json!({ "enabled": enabled }), allowed_origin);
+            let enabled = match state.toggle_enabled() {
+                Ok(v) => v,
+                Err(error) => {
+                    send_json(
+                        request,
+                        500,
+                        &serde_json::json!({"error":error}),
+                        allowed_origin,
+                    );
+                    return;
+                }
+            };
+            send_json(
+                request,
+                200,
+                &serde_json::json!({ "enabled": enabled }),
+                allowed_origin,
+            );
         }
 
         (&Method::Post, "/api/record") => {
             let body: RecordBody = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err((code, e)) => {
-                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
+                    send_json(
+                        request,
+                        code,
+                        &serde_json::json!({ "error": e }),
+                        allowed_origin,
+                    );
                     return;
                 }
             };
             state.record_replacement(&body.uri, &body.title, &body.artist, &body.ym_id);
-            send_json(request, 200, &serde_json::json!({ "ok": true }), allowed_origin);
-        }
-
-        (&Method::Post, "/api/log") => {
-            let body: LogBody = match read_json_body(&mut request) {
-                Ok(v) => v,
-                Err((code, e)) => {
-                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
-                    return;
-                }
-            };
-            let clean = sanitize_log_message(&body.message);
-            if !clean.is_empty() {
-                let msg = format!("[EXT] {clean}");
-                match body.level.to_ascii_lowercase().as_str() {
-                    "warn" => state.logger.warn(&msg),
-                    "error" => state.logger.error(&msg),
-                    _ => state.logger.info(&msg),
-                }
-            }
-            send_json(request, 200, &serde_json::json!({ "ok": true }), allowed_origin);
+            send_json(
+                request,
+                200,
+                &serde_json::json!({ "ok": true }),
+                allowed_origin,
+            );
         }
 
         (&Method::Post, "/api/notify") => {
             let body: NotifyBody = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err((code, e)) => {
-                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
+                    send_json(
+                        request,
+                        code,
+                        &serde_json::json!({ "error": e }),
+                        allowed_origin,
+                    );
                     return;
                 }
             };
@@ -1439,7 +1460,12 @@ fn handle_request(
             let body: WaveSettingsBody = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err((code, e)) => {
-                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
+                    send_json(
+                        request,
+                        code,
+                        &serde_json::json!({ "error": e }),
+                        allowed_origin,
+                    );
                     return;
                 }
             };
@@ -1449,7 +1475,12 @@ fn handle_request(
                 body.mood.as_deref(),
             ) {
                 Ok(wave) => send_json(request, 200, &wave, allowed_origin),
-                Err(e) => send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin),
+                Err(e) => send_json(
+                    request,
+                    400,
+                    &serde_json::json!({ "error": e }),
+                    allowed_origin,
+                ),
             }
         }
 
@@ -1457,7 +1488,12 @@ fn handle_request(
             let body: WaveFeedbackBody = match read_json_body(&mut request) {
                 Ok(v) => v,
                 Err((code, e)) => {
-                    send_json(request, code, &serde_json::json!({ "error": e }), allowed_origin);
+                    send_json(
+                        request,
+                        code,
+                        &serde_json::json!({ "error": e }),
+                        allowed_origin,
+                    );
                     return;
                 }
             };
@@ -1468,17 +1504,38 @@ fn handle_request(
                 body.channel.as_deref(),
             ) {
                 Ok(wave) => send_json(request, 200, &wave, allowed_origin),
-                Err(e) => send_json(request, 400, &serde_json::json!({ "error": e }), allowed_origin),
+                Err(e) => send_json(
+                    request,
+                    400,
+                    &serde_json::json!({ "error": e }),
+                    allowed_origin,
+                ),
             }
         }
 
         (&Method::Post, "/api/wave/reset") => {
-            let wave = state.reset_wave_history();
+            let wave = match state.reset_wave_history() {
+                Ok(v) => v,
+                Err(error) => {
+                    send_json(
+                        request,
+                        500,
+                        &serde_json::json!({"error":error}),
+                        allowed_origin,
+                    );
+                    return;
+                }
+            };
             send_json(request, 200, &wave, allowed_origin);
         }
 
         _ => {
-            send_json(request, 404, &serde_json::json!({ "error": "not found" }), allowed_origin);
+            send_json(
+                request,
+                404,
+                &serde_json::json!({ "error": "not found" }),
+                allowed_origin,
+            );
         }
     }
 }
@@ -1494,13 +1551,80 @@ mod tests {
         assert!(is_allowed_origin("sp://xpui"));
         assert!(!is_allowed_origin("https://evil.example"));
         assert!(!is_allowed_origin("null"));
-        assert!(!is_allowed_origin("https://xpui.app.spotify.com.evil.example"));
+        assert!(!is_allowed_origin(
+            "https://xpui.app.spotify.com.evil.example"
+        ));
     }
-
     #[test]
-    fn sanitize_log_message_strips_crlf_and_truncates() {
-        assert_eq!(sanitize_log_message("ok\r\n[FAKE] forged"), "ok  [FAKE] forged");
-        let long = "a".repeat(600);
-        assert_eq!(sanitize_log_message(&long).chars().count(), 500);
+    fn loopback_api_requires_authenticated_session_even_from_spotify_origin() {
+        let root = std::env::temp_dir().join(format!(
+            "spotcensor-http-{}",
+            crate::ipc::random_key().unwrap()
+        ));
+        let paths = crate::config::AppPaths::from_base_dir(root.clone()).unwrap();
+        let state = AppState::load(paths.clone()).unwrap();
+        let key = crate::ipc::random_key().unwrap();
+        crate::config::write_bytes_atomic(
+            &paths.staging_dir,
+            &paths.settings_path.with_file_name("ipc-key"),
+            key.as_bytes(),
+        )
+        .unwrap();
+        let session = crate::ipc::random_key().unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let pool = PrefetchPool::spawn(Arc::clone(&state));
+        let running_session = session.clone();
+        let worker = thread::spawn(move || {
+            for _ in 0..5 {
+                let request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                handle_request(request, &state, &pool, port, &running_session);
+            }
+        });
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(4))
+            .build();
+        let url = format!("http://127.0.0.1:{port}/api");
+        let origin = "https://xpui.app.spotify.com";
+        let denied = agent
+            .get(&format!("{url}/status"))
+            .set("Origin", origin)
+            .set("X-SpotCensor-Client", "1")
+            .call();
+        assert!(matches!(denied, Err(ureq::Error::Status(401, _))));
+        let denied = agent
+            .post(&format!("{url}/session"))
+            .set("Origin", origin)
+            .call();
+        assert!(matches!(denied, Err(ureq::Error::Status(403, _))));
+        let denied = agent
+            .post(&format!("{url}/session"))
+            .set("Origin", "https://example.org")
+            .set("X-SpotCensor-Key", &key)
+            .call();
+        assert!(matches!(denied, Err(ureq::Error::Status(403, _))));
+        let bootstrap = agent
+            .post(&format!("{url}/session"))
+            .set("Origin", origin)
+            .set("X-SpotCensor-Key", &key)
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let response: serde_json::Value = serde_json::from_str(&bootstrap).unwrap();
+        assert!(response["session"].as_str() == Some(session.as_str()));
+        let status = agent
+            .get(&format!("{url}/status"))
+            .set("Origin", origin)
+            .set("X-SpotCensor-Session", &session)
+            .call()
+            .unwrap();
+        assert_eq!(status.status(), 200);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

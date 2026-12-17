@@ -190,11 +190,7 @@ impl SoundCloudClient {
             return Ok(None);
         }
 
-        let primary_artist = artists
-            .first()
-            .map(String::as_str)
-            .unwrap_or("")
-            .trim();
+        let primary_artist = artists.first().map(String::as_str).unwrap_or("").trim();
         let search_title = clean_search_title_for_query(&clean_title);
         let query = if primary_artist.is_empty() {
             search_title
@@ -224,7 +220,7 @@ impl SoundCloudClient {
         );
 
         if let Some(ref m) = matched {
-            logger.info(&format!(
+            logger.info(crate::private_event!(
                 "SoundCloud HIT: {} - {} -> sc:{} ({} - {}, {} ms, {})",
                 if primary_artist.is_empty() {
                     "Unknown"
@@ -239,7 +235,7 @@ impl SoundCloudClient {
                 m.preset
             ));
         } else {
-            logger.info(&format!(
+            logger.info(crate::private_event!(
                 "SoundCloud MISS: {} - {}",
                 if primary_artist.is_empty() {
                     "Unknown"
@@ -253,7 +249,11 @@ impl SoundCloudClient {
         Ok(matched)
     }
 
-    fn fetch_search(&self, query: &str, client_id: &str) -> Result<ScSearchResponse, SpotCensorError> {
+    fn fetch_search(
+        &self,
+        query: &str,
+        client_id: &str,
+    ) -> Result<ScSearchResponse, SpotCensorError> {
         let url = format!(
             "https://api-v2.soundcloud.com/search/tracks?q={}&client_id={}&limit=10",
             percent_encode(query),
@@ -334,7 +334,7 @@ impl SoundCloudClient {
         let fmt = detect_audio_format(&bytes)?;
         validate_decoded_payload(fmt, &bytes)?;
 
-        logger.info(&format!(
+        logger.info(crate::private_event!(
             "Downloaded SoundCloud track {} ({} - {}, {}, {} KB, {} segs) in {} ms",
             matched.sc_id,
             matched.artist,
@@ -475,7 +475,9 @@ impl SoundCloudClient {
             let item = slot
                 .into_inner()
                 .map_err(|_| SpotCensorError::Http("HLS worker mutex poisoned".to_string()))?
-                .ok_or_else(|| SpotCensorError::Http("missing downloaded HLS segment".to_string()))?;
+                .ok_or_else(|| {
+                    SpotCensorError::Http("missing downloaded HLS segment".to_string())
+                })?;
             let chunk = item?;
             if combined.len() + chunk.len() > MAX_AUDIO_BYTES {
                 return Err(SpotCensorError::InvalidAudio(
@@ -741,9 +743,17 @@ fn pick_best_transcoding(transcodings: &[ScTranscoding]) -> Option<(&ScTranscodi
             continue;
         }
         let is_prog_mp3 = tr.format.protocol.eq_ignore_ascii_case("progressive")
-            && tr.format.mime_type.to_ascii_lowercase().contains("audio/mpeg");
+            && tr
+                .format
+                .mime_type
+                .to_ascii_lowercase()
+                .contains("audio/mpeg");
         let is_hls_aac = tr.format.protocol.eq_ignore_ascii_case("hls")
-            && tr.format.mime_type.to_ascii_lowercase().contains("audio/mp4");
+            && tr
+                .format
+                .mime_type
+                .to_ascii_lowercase()
+                .contains("audio/mp4");
         if !is_prog_mp3 && !is_hls_aac {
             continue;
         }
@@ -788,7 +798,9 @@ fn select_best_candidate(
         if item.duration < min_dur {
             continue;
         }
-        if item.full_duration > 0 && item.duration.saturating_mul(100) < item.full_duration.saturating_mul(80) {
+        if item.full_duration > 0
+            && item.duration.saturating_mul(100) < item.full_duration.saturating_mul(80)
+        {
             continue;
         }
 
@@ -796,10 +808,9 @@ fn select_best_candidate(
             continue;
         };
 
-        if NON_ORIGINAL_KEYWORDS
-            .iter()
-            .any(|kw| contains_word_phrase(&item.title, kw) && !contains_word_phrase(clean_title, kw))
-        {
+        if NON_ORIGINAL_KEYWORDS.iter().any(|kw| {
+            contains_word_phrase(&item.title, kw) && !contains_word_phrase(clean_title, kw)
+        }) {
             continue;
         }
 
@@ -851,7 +862,8 @@ fn select_best_candidate(
             && (norm_sc_title.contains(&norm_title) || norm_title.contains(clean_sc_title))
         {
             score += 20;
-        } else if !norm_title.is_empty() && token_overlap_ratio(&norm_title, clean_sc_title) >= 0.6 {
+        } else if !norm_title.is_empty() && token_overlap_ratio(&norm_title, clean_sc_title) >= 0.6
+        {
             score += 15;
         } else {
             continue;
@@ -888,7 +900,10 @@ fn select_best_candidate(
             preset: tr.preset.clone(),
         };
 
-        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score > *best_score)
+        {
             best = Some((score, cand));
         }
     }
@@ -911,6 +926,13 @@ pub fn parse_hls_m3u8(
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
+        }
+        if line.starts_with("#EXT-X-BYTERANGE:")
+            || (line.starts_with("#EXT-X-MAP:") && line.contains("BYTERANGE="))
+        {
+            return Err(SpotCensorError::InvalidAudio(
+                "byte-range HLS is not supported".into(),
+            ));
         }
         if line.starts_with("#EXT-X-KEY:") {
             if !line.to_ascii_uppercase().contains("METHOD=NONE") {
@@ -979,8 +1001,8 @@ https://cdn.example.org/seg000.m4s
 https://cdn.example.org/seg001.m4s
 #EXT-X-ENDLIST
 ";
-        let (init, segs) = parse_hls_m3u8(playlist, "https://cdn.example.org/playlist.m3u8")
-            .expect("valid m3u8");
+        let (init, segs) =
+            parse_hls_m3u8(playlist, "https://cdn.example.org/playlist.m3u8").expect("valid m3u8");
         assert_eq!(
             init.as_deref(),
             Some("https://cdn.example.org/init.mp4?token=1")
@@ -1018,7 +1040,11 @@ https://cdn.example.org/seg001.m4s
                     verified: true,
                 },
                 media: ScMedia {
-                    transcodings: vec![make_tr("aac_160k", "hls", "audio/mp4; codecs=\"mp4a.40.2\"")],
+                    transcodings: vec![make_tr(
+                        "aac_160k",
+                        "hls",
+                        "audio/mp4; codecs=\"mp4a.40.2\"",
+                    )],
                 },
             },
             ScTrackItem {
@@ -1033,7 +1059,11 @@ https://cdn.example.org/seg001.m4s
                     verified: false,
                 },
                 media: ScMedia {
-                    transcodings: vec![make_tr("aac_160k", "hls", "audio/mp4; codecs=\"mp4a.40.2\"")],
+                    transcodings: vec![make_tr(
+                        "aac_160k",
+                        "hls",
+                        "audio/mp4; codecs=\"mp4a.40.2\"",
+                    )],
                 },
             },
             ScTrackItem {
@@ -1106,7 +1136,9 @@ https://cdn.example.org/seg001.m4s
         assert!(!contains_word_phrase("Слива", "слив"));
         assert!(contains_word_phrase("Track (Slowed + Reverb)", "slowed"));
 
-        let urls = extract_asset_script_urls(r#"<script src="https://a-v2.sndcdn.com/assets/app.js?v=1"></script>"#);
+        let urls = extract_asset_script_urls(
+            r#"<script src="https://a-v2.sndcdn.com/assets/app.js?v=1"></script>"#,
+        );
         assert_eq!(urls.len(), 1);
 
         assert_eq!(
@@ -1117,5 +1149,14 @@ https://cdn.example.org/seg001.m4s
             extract_client_id_from_js("client_id:\"abcdef1234567890abcdef1234\""),
             Some("abcdef1234567890abcdef1234".to_string())
         );
+    }
+    #[test]
+    fn rejects_byte_range_playlists() {
+        for tag in [
+            "#EXT-X-BYTERANGE:5@0",
+            "#EXT-X-MAP:URI=\"a\",BYTERANGE=\"5@0\"",
+        ] {
+            assert!(parse_hls_m3u8(&format!("{tag}\na"), "https://example.org/a.m3u8").is_err());
+        }
     }
 }

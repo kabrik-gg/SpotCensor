@@ -27,6 +27,47 @@ pub struct AppPaths {
     pub log_path: PathBuf,
 }
 
+pub fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+pub fn ensure_real_directory(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !is_reparse_point(&meta) => return Ok(()),
+        Ok(_) => return Err(std::io::Error::other("expected a real data directory")),
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+        Err(_) => fs::create_dir_all(path)?,
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || is_reparse_point(&meta) {
+        return Err(std::io::Error::other("expected a real data directory"));
+    }
+    Ok(())
+}
+
+pub fn open_regular_file(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing file directory"))?;
+    let directory = fs::symlink_metadata(parent)?;
+    if !directory.is_dir() || is_reparse_point(&directory) {
+        return Err(std::io::Error::other("unsafe file directory"));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || is_reparse_point(&meta) {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    Ok(file)
+}
+
 impl AppPaths {
     /// Resolves standard application paths and ensures directories exist.
     pub fn resolve() -> Result<Self, SpotCensorError> {
@@ -43,11 +84,15 @@ impl AppPaths {
         let staging_dir = base_dir.join("Staging");
         let lyrics_dir = base_dir.join("Lyrics");
         let custom_dir = base_dir.join("Custom");
-        fs::create_dir_all(&base_dir)?;
-        fs::create_dir_all(&tracks_dir)?;
-        fs::create_dir_all(&staging_dir)?;
-        fs::create_dir_all(&lyrics_dir)?;
-        fs::create_dir_all(&custom_dir)?;
+        for path in [
+            &base_dir,
+            &tracks_dir,
+            &staging_dir,
+            &lyrics_dir,
+            &custom_dir,
+        ] {
+            ensure_real_directory(path)?;
+        }
         Ok(Self {
             db_cache_path: base_dir.join("db_cache.json"),
             settings_path: base_dir.join("settings.json"),
@@ -71,6 +116,9 @@ pub struct Settings {
     pub enabled: bool,
     pub port: u16,
     pub sync_interval_mins: u64,
+    pub automatic_sync: bool,
+    pub automatic_prefetch: bool,
+    pub automatic_online_fallback: bool,
     pub tag_suffix: bool,
     pub max_cache_mb: u64,
     pub quiet_mode: bool,
@@ -83,6 +131,9 @@ impl Default for Settings {
             enabled: true,
             port: 41957,
             sync_interval_mins: 30,
+            automatic_sync: false,
+            automatic_prefetch: false,
+            automatic_online_fallback: false,
             tag_suffix: true,
             max_cache_mb: 1024,
             quiet_mode: false,
@@ -150,9 +201,19 @@ pub fn unique_tmp_path(dir: &Path, stem: &str) -> PathBuf {
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let clean_stem: String = stem
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    let base = if clean_stem.is_empty() { "tmp" } else { clean_stem.as_str() };
+    let base = if clean_stem.is_empty() {
+        "tmp"
+    } else {
+        clean_stem.as_str()
+    };
     dir.join(format!("{base}.{pid}.{seq}.tmp"))
 }
 
@@ -197,14 +258,11 @@ pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> Result<(), SpotCensorError
 
 /// Writes `bytes` to a unique temporary file in `tmp_dir`, fsyncs, and atomically replaces `dst`.
 pub fn write_bytes_atomic(tmp_dir: &Path, dst: &Path, bytes: &[u8]) -> Result<(), SpotCensorError> {
-    fs::create_dir_all(tmp_dir)?;
+    ensure_real_directory(tmp_dir)?;
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_real_directory(parent)?;
     }
-    let stem = dst
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let stem = dst.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp = unique_tmp_path(tmp_dir, stem);
     let write_res = (|| -> Result<(), SpotCensorError> {
         let mut f = File::create(&tmp)?;
@@ -239,7 +297,10 @@ pub fn load_json_with_backup<T: DeserializeOwned + Default>(path: &Path) -> (T, 
             let _ = fs::copy(path, &backup);
             (
                 T::default(),
-                Some(format!("parse failed (backed up to {}): {err}", backup.display())),
+                Some(format!(
+                    "parse failed (backed up to {}): {err}",
+                    backup.display()
+                )),
             )
         }
     }
@@ -301,7 +362,11 @@ impl Logger {
         let safe_level = sanitize_log_text(level, 16);
         let safe_msg = sanitize_log_text(msg, MAX_LOG_LINE_CHARS);
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
             let _ = writeln!(f, "[{ts}] [{safe_level}] {safe_msg}");
         }
     }

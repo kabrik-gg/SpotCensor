@@ -1,9 +1,19 @@
 #![windows_subsystem = "windows"]
 
+// Log the static diagnostic label without rendering values supplied by the user or network.
+#[macro_export]
+macro_rules! private_event {
+    ($message:literal $($details:tt)*) => {{
+        let _ = format_args!($message $($details)*);
+        $message.split('{').next().unwrap_or("").trim_end_matches([' ', ':', '('])
+    }};
+}
+
 mod config;
 mod db;
 mod downloader;
 mod error;
+mod ipc;
 mod lyrics;
 mod mp4_remux;
 mod normalize;
@@ -59,6 +69,13 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 }
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--provision-extensions")
+    {
+        return ipc::provision_current_installation(&AppPaths::resolve()?);
+    }
+
     let Some(_instance_guard) = acquire_single_instance() else {
         return Ok(());
     };
@@ -67,29 +84,36 @@ fn main() -> anyhow::Result<()> {
     let state = AppState::load(paths)?;
     state.logger.info("SpotCensor starting...");
 
-    let (port, sync_interval_mins) = state
+    let (port, sync_interval_mins, automatic_sync) = state
         .settings
         .read()
-        .map(|s| (s.port, s.sync_interval_mins.clamp(5, 1440)))
-        .unwrap_or((41957, 30));
+        .map(|s| {
+            (
+                s.port,
+                s.sync_interval_mins.clamp(5, 1440),
+                s.automatic_sync,
+            )
+        })
+        .unwrap_or((41957, 30, false));
 
-    // Start initial DB sync immediately in background.
-    state.trigger_sync();
-
-    // Periodic background DB sync thread.
-    let periodic_state = Arc::clone(&state);
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_secs(sync_interval_mins.saturating_mul(60)));
-        periodic_state.trigger_sync();
-    });
+    if automatic_sync {
+        state.trigger_sync();
+        let periodic_state = Arc::clone(&state);
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(sync_interval_mins.saturating_mul(60)));
+            periodic_state.trigger_sync();
+        });
+    }
 
     if let Err(err) = server::spawn_server(Arc::clone(&state), port) {
-        state.logger.error(&err);
+        state.logger.error("Local HTTP server failed to start.");
         anyhow::bail!(err);
     }
 
     if let Err(err) = tray::run_tray_loop(Arc::clone(&state)) {
-        state.logger.error(&format!("Tray loop failed: {err}"));
+        state
+            .logger
+            .error(crate::private_event!("Tray loop failed: {err}"));
         return Err(err);
     }
     Ok(())

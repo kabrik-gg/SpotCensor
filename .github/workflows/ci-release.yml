@@ -45,6 +45,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          node extension/build.cjs --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test extension/tests/regression.test.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --check extension/spotcensor.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --check extension/spotcensor-wave.js
@@ -101,29 +105,17 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $sortedTags = @(git tag -l "v*" | Where-Object { $_ -match '^v(\d+)\.(\d+)\.(\d+)$' } | Sort-Object { [version]($_ -replace '^v', '') })
-          if ($env:GITHUB_REF -like 'refs/tags/v*') {
-            $tag = $env:GITHUB_REF_NAME
-            $prevTag = $sortedTags | Where-Object { [version]($_ -replace '^v', '') -lt [version]($tag -replace '^v', '') } | Select-Object -Last 1
-          } else {
-            $prevTag = $sortedTags | Select-Object -Last 1
-            $cargoVer = $null
-            $cargoMatch = Select-String -Path "Cargo.toml" -Pattern '^\s*version\s*=\s*"(\d+\.\d+\.\d+)"' | Select-Object -First 1
-            if ($cargoMatch) {
-              $cargoVer = $cargoMatch.Matches[0].Groups[1].Value
-            }
-            if ($cargoVer -and ($sortedTags -notcontains "v$cargoVer") -and ((-not $prevTag) -or ([version]$cargoVer -gt [version]($prevTag -replace '^v', '')))) {
-              $tag = "v$cargoVer"
-            } elseif ($prevTag -and ($prevTag -match '^v(\d+)\.(\d+)\.(\d+)$')) {
-              $maj = [int]$Matches[1]
-              $min = [int]$Matches[2]
-              $pat = [int]$Matches[3] + 1
-              $tag = "v$maj.$min.$pat"
-            } else {
-              $tag = "v1.0.0"
-            }
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"').Matches[0].Groups[1].Value
+          if (!$ver) { throw 'Missing package version' }
+          $tag = "v$ver"
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            if ($env:GITHUB_REF_NAME -ne $tag) { throw "Tag must match $tag" }
+          } elseif ($sortedTags -contains $tag) {
+            Write-Host "Version $tag already tagged. Keeping existing release."
+            exit 0
           }
+          $prevTag = $sortedTags | Where-Object { [version]($_ -replace '^v', '') -lt [version]$ver } | Select-Object -Last 1
 
-          $ver = $tag -replace '^v', ''
           $notes = @()
 
           if (Test-Path CHANGELOG.md) {
@@ -168,10 +160,7 @@ jobs:
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist/SpotCensor.exe dist/SpotCensor-windows-x64.zip dist/SHA256SUMS.txt --clobber
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --notes-file release_notes.md
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host "Release $tag already exists. Keeping existing assets."
           } else {
             gh release create $tag dist/SpotCensor.exe dist/SpotCensor-windows-x64.zip dist/SHA256SUMS.txt --target $env:GITHUB_SHA --title "SpotCensor $tag" --notes-file release_notes.md
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

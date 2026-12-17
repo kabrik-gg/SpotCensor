@@ -19,7 +19,7 @@
 ## Установка
 
 1. Скачайте `SpotCensor-windows-x64.zip` (или `SpotCensor_Setup_*.exe`, если приложен к релизу) из раздела Releases.
-2. Для архива: распакуйте файлы в отдельную папку (сохранив подпапку `extension\spotcensor.js` и `extension\spotcensor-wave.js`), скопируйте оба `.js` в `%APPDATA%\spicetify\Extensions\`, выполните `spicetify config extensions spotcensor.js spotcensor-wave.js` и `spicetify -n backup apply`, затем запустите `SpotCensor.exe`.
+2. Для архива: распакуйте файлы в отдельную папку (сохранив подпапку `extension\spotcensor.js` и `extension\spotcensor-wave.js`), выполните `Start-Process .\SpotCensor.exe -ArgumentList --provision-extensions -Wait`, выполните `spicetify config extensions spotcensor.js spotcensor-wave.js` и `spicetify -n backup apply`, затем запустите `SpotCensor.exe`.
 3. Для установщика: запустите `SpotCensor_Setup_*.exe` — он установит службу `SpotCensor.exe`, Spicetify и расширения, а при выборе компонентов подключит Lyrics Plus и 404Lyrics.
 
 ## Сборка из исходников
@@ -35,3 +35,32 @@ cargo build --release --locked
 ## Удаление
 
 При установке через инсталлятор удалите программу через стандартный раздел «Приложения и возможности» в Windows (либо через `uninstall.ps1` при ручной установке). Кэш треков, тексты, история волны и настройки хранятся в `%LOCALAPPDATA%\SpotCensor`.
+
+## Хранение записей и восстановление
+
+Ручные MP3 и M4A находятся в %LOCALAPPDATA%\SpotCensor\Custom. В контекстном меню можно указать имя уже лежащего там файла или сбросить привязку пустой строкой. Порядок поиска — явная привязка, файл с ID Spotify в Custom, затем Automatic. Новые сохранённые записи SoundCloud помещаются в Automatic. Старые файлы в Custom сохраняются, поскольку их происхождение неизвестно. Удаление данных очищает Automatic, но сохраняет Custom. Удаление настроек сбрасывает привязки имён.
+
+После успешной синхронизации служба сохраняет индекс для запуска без сети. Обе части используют 127.0.0.1:41957. Другое значение port в старых настройках игнорируется с записью в журнал. Плейлисты HLS с диапазонами байтов пока отклоняются. Если Spotify не подтверждает идентификаторы позиций в очереди, Волна оставляет прежние песни на месте.
+
+## Разработка
+
+Для расширений нужен Node.js 20 или новее. Редактируйте файлы в extension/src/core и extension/src/wave. Список и порядок файлов задаёт extension/build.cjs. Каждый пакет исполняется в своей общей закрытой области видимости. Готовые JS нужно хранить в Git вместе с исходниками.
+
+~~~powershell
+node extension/build.cjs
+node extension/build.cjs --check
+node --test extension/tests/regression.test.cjs
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --release --locked
+~~~
+
+Для сборки установщика нужен Inno Setup 6 с поддержкой x64compatible. Запустите .\Build-Installer.ps1 из корня проекта. Подготовьте копии Spicetify и 404Lyrics в installer/bundle либо укажите -VendorBundle. Скрипт копирует только файлы из явного списка. Версия берётся из Cargo.toml. Перед выпуском обновите её и Cargo.lock. CI проверяет совпадение тега с версией пакета и не публикует повторно уже помеченную версию при обычном push.
+
+Приложения текстов устанавливаются отдельно. Существующие каталоги 404Lyrics и файлы Spicy Lyrics сохраняются. Удаление через Inno Setup отменяет только зарегистрированные установщиком опции. Для ручного удаления опций используйте .\uninstall.ps1 -RemoveLyricsApps. Общие файлы приложений остаются на диске.
+
+## Приватность
+
+После установки выберите «Обновить базу сейчас» в трее SpotCensor, если нужен свежий индекс. При запуске доступен сохранённый индекс. В settings.json можно включить automatic_sync для обновлений в фоне, automatic_prefetch для фоновой загрузки очереди и automatic_online_fallback для автоматических запросов к SoundCloud и LRCLIB. Поиск SoundCloud из контекстного меню доступен отдельно.
+
+Установщик и восстановление через трей подготавливают расширения с локальным ключом установки. Служба выдаёт новый токен при каждом запуске. Подготовленные файлы из профиля Spotify и файл ipc-key содержат ключ для локального доступа. Храните их в профиле Windows. Для переносимой установки используйте шаблоны из архива и команду подготовки из раздела установки.
