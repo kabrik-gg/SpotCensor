@@ -22,6 +22,11 @@ function Write-Log {
 
 Set-Content -Path $LogPath -Value "" -Encoding UTF8
 Write-Log "Applying SpotCensor extensions."
+if ((Test-Path -LiteralPath "$env:APPDATA\Spotify\Spotify.exe") -and
+    !(Test-Path -LiteralPath "$env:APPDATA\Spotify\prefs" -PathType Leaf)) {
+    Write-Log "ERROR: Spotify prefs missing. Open Spotify once, close it and retry."
+    exit 2
+}
 
 $SpicetifyDir = Join-Path $env:LOCALAPPDATA "spicetify"
 $SpicetifyBin = Join-Path $SpicetifyDir "spicetify.exe"
@@ -62,7 +67,8 @@ if (Test-Path $XpuiSpa) {
 $patch = Start-Process -FilePath (Join-Path $AppDir 'SpotCensor.exe') -ArgumentList '--provision-extensions' -WindowStyle Hidden -Wait -PassThru
 if ($patch.ExitCode -ne 0) { throw 'SpotCensor could not provision Spotify extensions.' }
 
-$spotifyProcs = Get-Process -Name "Spotify" -ErrorAction SilentlyContinue
+$spotifyProcs = Get-Process -Name "Spotify" -ErrorAction SilentlyContinue |
+    Where-Object { $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId -and $_.Path -eq $SpotifyExe }
 if ($spotifyProcs) {
     Write-Log "Stopping running Spotify processes..."
     $spotifyProcs | Stop-Process -Force

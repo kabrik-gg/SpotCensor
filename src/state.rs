@@ -34,6 +34,31 @@ pub struct AppState {
     sync_in_flight: AtomicBool,
 }
 
+#[derive(Clone, Copy)]
+pub enum NetworkSetting {
+    Sync,
+    Prefetch,
+    OnlineFallback,
+}
+
+impl NetworkSetting {
+    fn field(self, settings: &mut Settings) -> &mut bool {
+        match self {
+            Self::Sync => &mut settings.automatic_sync,
+            Self::Prefetch => &mut settings.automatic_prefetch,
+            Self::OnlineFallback => &mut settings.automatic_online_fallback,
+        }
+    }
+
+    pub fn enabled(self, settings: &Settings) -> bool {
+        match self {
+            Self::Sync => settings.automatic_sync,
+            Self::Prefetch => settings.automatic_prefetch,
+            Self::OnlineFallback => settings.automatic_online_fallback,
+        }
+    }
+}
+
 impl AppState {
     pub fn load(paths: AppPaths) -> Result<Arc<Self>, SpotCensorError> {
         let logger = Logger::new(paths.log_path.clone());
@@ -119,6 +144,20 @@ impl AppState {
                 path.display()
             ));
             e.to_string()
+        })
+    }
+
+    pub fn network_setting_enabled(&self, setting: NetworkSetting) -> bool {
+        self.settings
+            .read()
+            .is_ok_and(|settings| setting.enabled(&settings))
+    }
+
+    pub fn toggle_network_setting(&self, setting: NetworkSetting) -> Result<bool, String> {
+        self.change_settings(|settings| {
+            let enabled = setting.field(settings);
+            *enabled = !*enabled;
+            *enabled
         })
     }
 
@@ -476,6 +515,33 @@ mod tests {
         assert!(!state.is_ignored("spotify:track:x"));
         assert!(state.update_wave_settings(None, None, Some("sad")).is_err());
         assert_ne!(state.wave_snapshot().mood, "sad");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn network_switches_default_to_off_and_persist_independently() {
+        let dir = std::env::temp_dir().join(format!(
+            "spotcensor-network-{}",
+            crate::ipc::random_key().unwrap()
+        ));
+        let paths = AppPaths::from_base_dir(dir.clone()).unwrap();
+        let state = AppState::load(paths.clone()).unwrap();
+        for setting in [
+            NetworkSetting::Sync,
+            NetworkSetting::Prefetch,
+            NetworkSetting::OnlineFallback,
+        ] {
+            assert!(!state.network_setting_enabled(setting));
+        }
+        assert!(state
+            .toggle_network_setting(NetworkSetting::Prefetch)
+            .unwrap());
+        assert!(!state.network_setting_enabled(NetworkSetting::Sync));
+        assert!(!state.network_setting_enabled(NetworkSetting::OnlineFallback));
+        let restored = AppState::load(paths).unwrap();
+        assert!(restored.network_setting_enabled(NetworkSetting::Prefetch));
+        assert!(!restored
+            .toggle_network_setting(NetworkSetting::Prefetch)
+            .unwrap());
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -33,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPEDWINDOW,
 };
 
-use crate::state::AppState;
+use crate::state::{AppState, NetworkSetting};
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_PATCH_DONE: u32 = WM_APP + 2;
@@ -173,6 +173,23 @@ const CMD_OPEN_LOG: usize = 1009;
 const CMD_TOGGLE_AUTOSTART: usize = 1010;
 const CMD_CLEAR_CACHE: usize = 1011;
 const CMD_EXIT: usize = 1012;
+const CMD_AUTO_SYNC: usize = 1013;
+const CMD_AUTO_PREFETCH: usize = 1014;
+const CMD_ONLINE_FALLBACK: usize = 1015;
+
+const NETWORK_MENU: [(usize, NetworkSetting, &str); 3] = [
+    (CMD_AUTO_SYNC, NetworkSetting::Sync, "Обновлять базу в фоне"),
+    (
+        CMD_AUTO_PREFETCH,
+        NetworkSetting::Prefetch,
+        "Загружать треки из очереди заранее",
+    ),
+    (
+        CMD_ONLINE_FALLBACK,
+        NetworkSetting::OnlineFallback,
+        "Искать автоматически в SoundCloud и LRCLIB",
+    ),
+];
 
 struct TrayContext {
     state: Arc<AppState>,
@@ -675,6 +692,15 @@ fn show_context_menu(hwnd: HWND, state: &AppState) {
         let label_sync = to_wide("Обновить базу сейчас");
         AppendMenuW(menu, MF_STRING, CMD_SYNC_NOW, label_sync.as_ptr());
 
+        for (command, setting, text) in NETWORK_MENU {
+            let check = if state.network_setting_enabled(setting) {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let label = to_wide(text);
+            AppendMenuW(menu, MF_STRING | check, command, label.as_ptr());
+        }
         let label_repair = to_wide("Починить патч Spicetify");
         AppendMenuW(menu, MF_STRING, CMD_REPAIR_PATCH, label_repair.as_ptr());
 
@@ -888,6 +914,26 @@ unsafe fn tray_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
                         let ctx = unsafe { &*ptr };
                         refresh_tray(hwnd, ctx, true);
+                    }
+                    CMD_AUTO_SYNC | CMD_AUTO_PREFETCH | CMD_ONLINE_FALLBACK => {
+                        if let Some((_, setting, _)) =
+                            NETWORK_MENU.iter().find(|(id, _, _)| *id == cmd)
+                        {
+                            match state.toggle_network_setting(*setting) {
+                                Ok(true) if matches!(setting, NetworkSetting::Sync) => {
+                                    state.trigger_sync();
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    show_windows_notification(
+                                        "SpotCensor",
+                                        "Не удалось сохранить настройки",
+                                        true,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
                     }
                     CMD_REPAIR_PATCH => {
                         repair_spicetify_patch(state, hwnd as isize);

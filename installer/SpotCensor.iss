@@ -40,6 +40,10 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
+russian.FirstLaunch=Запустите Spotify, дождитесь загрузки и закройте его. Затем повторите установку SpotCensor.
+english.FirstLaunch=Open Spotify, wait for it to load, then close it and run SpotCensor Setup again.
+russian.PatchFailed=Не удалось применить патч Spicetify. Проверьте installer.log в папке SpotCensor.
+english.PatchFailed=Spicetify patch failed. Check installer.log in the SpotCensor folder.
 russian.CompCore=SpotCensor (служба в трее, подмена треков и .lrc)
 english.CompCore=SpotCensor (tray service, uncensored audio & .lrc replacement)
 russian.CompLyricsPlus=Lyrics Plus (тексты из LRCLIB / Genius)
@@ -94,6 +98,16 @@ Filename: "{userappdata}\Spotify\Spotify.exe"; Description: "{cm:LaunchSpotify}"
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\remove-patch.ps1"""; Flags: runhidden waituntilterminated; RunOnceId: "SpotCensorRemovePatch"
 
 [Code]
+var
+  PatchFailed: Boolean;
+
+procedure ReportFailure(MessageText: String);
+begin
+  Log(MessageText);
+  if not WizardSilent then
+    SuppressibleMsgBox(MessageText, mbError, MB_OK, IDOK);
+end;
+
 function HasSpotifyExe(): Boolean;
 begin
   Result := FileExists(ExpandConstant('{userappdata}\Spotify\Spotify.exe'));
@@ -104,12 +118,24 @@ begin
   Result := True;
   if not HasSpotifyExe() then
   begin
+    if WizardSilent then
+    begin
+      Log('Desktop Spotify missing');
+      Result := False;
+      Exit;
+    end;
     Result := SuppressibleMsgBox(
       CustomMessage('MissingSpotifyPrompt'),
       mbConfirmation,
       MB_YESNO,
       IDNO
     ) = IDYES;
+  end
+  else if not FileExists(ExpandConstant('{userappdata}\Spotify\prefs')) then
+  begin
+    Log('Spotify prefs missing');
+    ReportFailure(CustomMessage('FirstLaunch'));
+    Result := False;
   end;
 end;
 
@@ -142,9 +168,18 @@ begin
   begin
     if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), GetPatchArgs(''), '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
     begin
-      MsgBox('Spicetify patch failed (exit code ' + IntToStr(ResultCode) + '). See installer.log in the SpotCensor folder.', mbError, MB_OK);
+      PatchFailed := True;
+      Log('Spicetify patch failed, code ' + IntToStr(ResultCode));
+      ReportFailure(CustomMessage('PatchFailed'));
     end;
   end;
+end;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  Result := 0;
+  if PatchFailed then
+    Result := 20;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -165,6 +200,7 @@ begin
       DeleteFile(BaseDir + '\index-v1.json');
       DeleteFile(BaseDir + '\db_cache.json');
       DeleteFile(BaseDir + '\settings.json');
+      DeleteFile(BaseDir + '\ipc-key');
       DeleteFile(BaseDir + '\downloaded.json');
       DeleteFile(BaseDir + '\overrides.json');
       DeleteFile(BaseDir + '\wave.json');

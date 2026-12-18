@@ -58,6 +58,14 @@ pub fn restore_index(paths: &AppPaths) -> (TrackIndex, SyncStatus) {
     (TrackIndex::build(entries), status)
 }
 
+fn should_keep_previous_index(
+    index_ready: bool,
+    sources_available: usize,
+    sources_total: usize,
+) -> bool {
+    index_ready && sources_available < sources_total
+}
+
 fn sync_database_inner(
     paths: &AppPaths,
     extra_urls: &[String],
@@ -75,7 +83,9 @@ fn sync_database_inner(
             if is_safe_public_http_url(trimmed) {
                 urls.push(trimmed.to_string());
             } else {
-                logger.warn(crate::private_event!("Skipped unsafe extra_list_urls entry: {trimmed}"));
+                logger.warn(crate::private_event!(
+                    "Skipped unsafe extra_list_urls entry: {trimmed}"
+                ));
             }
         }
     }
@@ -93,7 +103,10 @@ fn sync_database_inner(
         })
         .unwrap_or_default();
 
-    logger.info(crate::private_event!("Fetching {} track list source(s)...", urls.len()));
+    logger.info(crate::private_event!(
+        "Fetching {} track list source(s)...",
+        urls.len()
+    ));
 
     let mut parsed_lists = Vec::new();
     let mut new_etags = HashMap::new();
@@ -231,6 +244,19 @@ fn sync_database_inner(
         return Err(last_fetch_err.unwrap_or_else(|| {
             SpotCensorError::Http("no database sources available".to_string())
         }));
+    }
+
+    // After a restart a failed source may have no per-source cache. Do not let a
+    // partial merge replace the last usable index before every source is represented.
+    let index_ready = status.read().is_ok_and(|value| value.ready);
+    if should_keep_previous_index(index_ready, new_parsed.len(), urls.len()) {
+        if let Ok(mut cache) = sync_cache.lock() {
+            cache.etags = new_etags;
+            cache.parsed_by_url = new_parsed;
+        }
+        return Err(SpotCensorError::Http(
+            "some database sources unavailable; kept the previous index".into(),
+        ));
     }
 
     let need_probe = force || prev_latency.is_empty() || now_epoch - last_probe_epoch >= 3 * 3600;
@@ -400,4 +426,16 @@ fn sync_database_inner(
         "DB sync complete: {resolved_count}/{db_count} tracks indexed."
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_keep_previous_index;
+
+    #[test]
+    fn keeps_an_existing_index_when_any_source_is_missing() {
+        assert!(should_keep_previous_index(true, 4, 5));
+        assert!(!should_keep_previous_index(true, 5, 5));
+        assert!(!should_keep_previous_index(false, 4, 5));
+    }
 }

@@ -48,7 +48,7 @@ if (Test-Path $InstalledExe) {
     Remove-Item $InstalledExe -Force
 }
 if ($PurgeData -and (Test-Path $LocalAppDir)) {
-    foreach ($name in @('Automatic','Tracks','Staging','Lyrics','settings.json','stats.json','overrides.json','db_cache.json','downloaded.json','index-v1.json','wave.json','spotcensor.log','spotcensor.log.1')) {
+    foreach ($name in @('Automatic','Tracks','Staging','Lyrics','settings.json','stats.json','overrides.json','db_cache.json','downloaded.json','index-v1.json','ipc-key','wave.json','spotcensor.log','spotcensor.log.1')) {
         $path = Join-Path $LocalAppDir $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
     }

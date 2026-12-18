@@ -32,7 +32,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EX
 use windows_sys::Win32::System::Threading::CreateMutexW;
 
 use crate::config::AppPaths;
-use crate::state::AppState;
+use crate::state::{AppState, NetworkSetting};
 
 struct SingleInstanceGuard(HANDLE);
 
@@ -98,12 +98,15 @@ fn main() -> anyhow::Result<()> {
 
     if automatic_sync {
         state.trigger_sync();
-        let periodic_state = Arc::clone(&state);
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_secs(sync_interval_mins.saturating_mul(60)));
-            periodic_state.trigger_sync();
-        });
     }
+
+    let periodic_state = Arc::clone(&state);
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(sync_interval_mins.saturating_mul(60)));
+        if periodic_state.network_setting_enabled(NetworkSetting::Sync) {
+            periodic_state.trigger_sync();
+        }
+    });
 
     if let Err(err) = server::spawn_server(Arc::clone(&state), port) {
         state.logger.error("Local HTTP server failed to start.");

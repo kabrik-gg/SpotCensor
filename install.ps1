@@ -20,6 +20,9 @@ $XpuiSpa = Join-Path $SpotifyAppsDir "xpui.spa"
 $XpuiBackup = Join-Path $LocalAppDir "xpui.spa.pre-spicetify.bak"
 
 Write-Host "[SpotCensor] Installing..." -ForegroundColor Cyan
+if (!(Test-Path -LiteralPath (Join-Path $env:APPDATA 'Spotify\prefs') -PathType Leaf)) {
+    throw 'Open desktop Spotify, wait for it to load, then close it and retry installation.'
+}
 
 if (-not $SkipBuild -or -not (Test-Path $ReleaseExe)) {
     Write-Host "[SpotCensor] Building release binary..."

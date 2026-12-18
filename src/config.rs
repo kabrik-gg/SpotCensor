@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -264,26 +264,28 @@ pub fn write_bytes_atomic(tmp_dir: &Path, dst: &Path, bytes: &[u8]) -> Result<()
     }
     let stem = dst.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp = unique_tmp_path(tmp_dir, stem);
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let write_res = (|| -> Result<(), SpotCensorError> {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        replace_file_atomic(&tmp, dst)
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
     })();
+    drop(file);
+    let write_res = write_res.and_then(|()| replace_file_atomic(&tmp, dst));
     if write_res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     write_res
 }
 
-/// Loads JSON from `path` (stripping optional UTF-8 BOM), backing up corrupt files instead of silently overwriting them.
+/// Loads JSON from a regular file and preserves malformed input for recovery.
 pub fn load_json_with_backup<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<String>) {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
+    let mut bytes = Vec::new();
+    match open_regular_file(path).and_then(|mut file| file.read_to_end(&mut bytes)) {
+        Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (T::default(), None),
         Err(err) => return (T::default(), Some(format!("read failed: {err}"))),
-    };
+    }
     let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
     match serde_json::from_slice(slice) {
         Ok(val) => (val, None),
@@ -293,15 +295,20 @@ pub fn load_json_with_backup<T: DeserializeOwned + Default>(path: &Path) -> (T, 
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("data.json");
-            let backup = path.with_file_name(format!("{file_name}.corrupt.{ts}"));
-            let _ = fs::copy(path, &backup);
-            (
-                T::default(),
-                Some(format!(
-                    "parse failed (backed up to {}): {err}",
-                    backup.display()
-                )),
-            )
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            let backup = unique_tmp_path(parent, &format!("{file_name}.corrupt.{ts}"));
+            let saved = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&backup)
+                .and_then(|mut file| file.write_all(&bytes))
+                .is_ok();
+            let message = if saved {
+                "parse failed; corrupt file backed up"
+            } else {
+                "parse failed; could not back up corrupt file"
+            };
+            (T::default(), Some(format!("{message}: {err}")))
         }
     }
 }
@@ -431,5 +438,39 @@ mod tests {
         assert!(!content.contains("FAKE\n"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn concurrent_atomic_writes_leave_complete_json_and_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "spotcensor-atomic-{}",
+            crate::ipc::random_key().unwrap()
+        ));
+        ensure_real_directory(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let writers = (0..4)
+                .map(|writer| {
+                    let barrier = &barrier;
+                    let path = &path;
+                    scope.spawn(move || {
+                        let data = serde_json::json!({"writer":writer,"payload":"x".repeat(4096)});
+                        barrier.wait();
+                        save_json_atomic(path, &data).is_ok()
+                    })
+                })
+                .collect::<Vec<_>>();
+            let completed = writers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .filter(|ok| *ok)
+                .count();
+            assert!(completed > 0);
+        });
+        let result: serde_json::Value = load_json_or_default(&path);
+        assert!(result["writer"].as_u64().is_some_and(|id| id < 4));
+        assert_eq!(result["payload"].as_str().unwrap(), "x".repeat(4096));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
