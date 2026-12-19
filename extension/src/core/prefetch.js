@@ -76,7 +76,8 @@
             }
         }
 
-        return { uri: "", title, artists, album: null, durationMs };
+        const uri = titleEl ? extractTrackUriFromHref(titleEl.getAttribute("href")) : "";
+        return { uri, title, artists, album: null, durationMs };
     }
 
     async function sendPrefetchBatch(items) {

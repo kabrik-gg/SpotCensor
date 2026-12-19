@@ -64,19 +64,19 @@ if (Test-Path $XpuiSpa) {
     Write-Log "Backed up xpui.spa to $XpuiBackup"
 }
 
-$patch = Start-Process -FilePath (Join-Path $AppDir 'SpotCensor.exe') -ArgumentList '--provision-extensions' -WindowStyle Hidden -Wait -PassThru
-if ($patch.ExitCode -ne 0) { throw 'SpotCensor could not provision Spotify extensions.' }
-
-$spotifyProcs = Get-Process -Name "Spotify" -ErrorAction SilentlyContinue |
-    Where-Object { $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId -and $_.Path -eq $SpotifyExe }
-if ($spotifyProcs) {
-    Write-Log "Stopping running Spotify processes..."
-    $spotifyProcs | Stop-Process -Force
-    Start-Sleep -Milliseconds 800
-}
-
 try {
     $ErrorActionPreference = "Continue"
+
+    $patch = Start-Process -FilePath (Join-Path $AppDir 'SpotCensor.exe') -ArgumentList '--provision-extensions' -WindowStyle Hidden -Wait -PassThru
+    if ($patch.ExitCode -ne 0) { throw "SpotCensor could not provision Spotify extensions ($($patch.ExitCode))." }
+
+    $spotifyProcs = Get-Process -Name "Spotify" -ErrorAction SilentlyContinue |
+        Where-Object { $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId -and $_.Path -eq $SpotifyExe }
+    if ($spotifyProcs) {
+        Write-Log "Stopping running Spotify processes..."
+        $spotifyProcs | Stop-Process -Force
+        Start-Sleep -Milliseconds 800
+    }
 
     foreach ($extName in @("spotcensor.js", "spotcensor-wave.js")) {
         & $SpicetifyBin config extensions $extName *> $null

@@ -11,7 +11,6 @@
 
 [Setup]
 AppId={{A94E7C12-3B8D-4F55-9D1C-6B2F8E40A715}
-AppMutex=Local\SpotCensorSingleInstance
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
@@ -139,6 +138,15 @@ begin
   end;
 end;
 
+function InitializeUninstall(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := True;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM SpotCensor.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 var
   ResultCode: Integer;
@@ -211,6 +219,8 @@ begin
       DeleteFile(BaseDir + '\xpui.spa.pre-spicetify.bak');
       DeleteFile(AppDir + '\installer.log');
       DeleteFile(AppDir + '\xpui.spa.pre-spicetify.bak');
+      DeleteFile(BaseDir + '\components.txt');
+      DeleteFile(AppDir + '\components.txt');
       RemoveDir(BaseDir);
     end;
   end;

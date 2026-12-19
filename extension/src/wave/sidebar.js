@@ -10,9 +10,20 @@
     return null;
   }
 
+  function getGridLayoutKey(container) {
+    const rightHidden = Boolean(container && container.closest('[data-right-sidebar-hidden="true"]'));
+    const width = typeof window !== "undefined" ? window.innerWidth || 0 : 0;
+    return `${rightHidden}|${width}`;
+  }
+
   function measureBaseGridRows(container) {
     if (!container) return DEFAULT_BASE_GRID_ROWS;
-    if (Array.isArray(container._scwBaseRows) && container._scwBaseRows.length > 0) {
+    const layoutKey = getGridLayoutKey(container);
+    if (
+      Array.isArray(container._scwBaseRows) &&
+      container._scwBaseRows.length > 0 &&
+      container._scwLayoutKey === layoutKey
+    ) {
       return container._scwBaseRows;
     }
 
@@ -44,6 +55,7 @@
     }
 
     container._scwBaseRows = rows;
+    container._scwLayoutKey = layoutKey;
     return rows;
   }
 
@@ -53,13 +65,14 @@
     );
     const mainRow = rows.find((r) => r.includes("main-view")) || DEFAULT_BASE_GRID_ROWS[2];
     const mainIdx = mainRow.indexOf("main-view");
+    const mainLastIdx = mainRow.lastIndexOf("main-view");
     const leftIdx = mainRow.indexOf("left-sidebar");
 
     let insertIdx;
     if (pos === "far-left") {
       insertIdx = 0;
     } else if (pos === "after-main") {
-      insertIdx = mainIdx + 1;
+      insertIdx = mainLastIdx + 1;
     } else if (pos === "far-right") {
       insertIdx = mainRow.length;
     } else {
@@ -85,7 +98,7 @@
       .join(" ");
 
     const noRightMain = mainRow.filter((area) => area !== "right-sidebar");
-    const noRightMainIdx = Math.max(0, noRightMain.indexOf("main-view"));
+    const noRightMainIdx = Math.max(0, noRightMain.lastIndexOf("main-view"));
     noRightMain.splice(noRightMainIdx + 1, 0, "wave-sidebar");
     const noRightAreaRows = rows.map((r) => {
       if (r.includes("main-view")) {
@@ -355,12 +368,52 @@
     });
   }
 
+  let layoutAttrObserver = null;
+  let layoutAttrTarget = null;
+  let layoutResizeBound = false;
+
+  function ensureLayoutWatchers(container) {
+    const attrHost =
+      (container && container.closest("[data-right-sidebar-hidden]")) || container;
+    if (attrHost && layoutAttrTarget !== attrHost && typeof MutationObserver === "function") {
+      if (layoutAttrObserver) layoutAttrObserver.disconnect();
+      layoutAttrTarget = attrHost;
+      layoutAttrObserver = new MutationObserver(() => {
+        const anchor = findSidebarGridAnchor();
+        if (anchor?.container) {
+          anchor.container._scwLayoutKey = "";
+          applyWaveGridLayout(anchor.container);
+        }
+      });
+      layoutAttrObserver.observe(attrHost, {
+        attributes: true,
+        attributeFilter: ["data-right-sidebar-hidden"],
+        subtree: false,
+      });
+    }
+    if (!layoutResizeBound && typeof window !== "undefined") {
+      layoutResizeBound = true;
+      let resizeTimer = 0;
+      window.addEventListener("resize", () => {
+        if (resizeTimer) clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          resizeTimer = 0;
+          const anchor = findSidebarGridAnchor();
+          if (anchor?.container) {
+            applyWaveGridLayout(anchor.container);
+          }
+        }, 120);
+      });
+    }
+  }
+
   function syncWaveSidebarMount() {
     const anchor = findSidebarGridAnchor();
     if (!anchor?.container) return;
 
     injectStyles();
     applyWaveGridLayout(anchor.container);
+    ensureLayoutWatchers(anchor.container);
     anchor.container.classList.add(GRID_CLASS);
 
     if (mountObserver && mountObserverTarget !== anchor.container) {

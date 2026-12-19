@@ -377,12 +377,20 @@ fn build_status_text(state: &AppState) -> (bool, String, String) {
         .map(|s| s.clone())
         .unwrap_or_default();
 
+    let has_err = sync.last_error.is_some();
     let header = if !enabled {
         "SpotCensor — На паузе".to_string()
     } else if sync.syncing && !sync.ready {
         "SpotCensor — Загрузка базы...".to_string()
     } else if sync.syncing {
         format!("SpotCensor — Обновление ({} треков)", sync.resolved_count)
+    } else if has_err && !sync.ready {
+        "SpotCensor — Ошибка синхронизации".to_string()
+    } else if has_err {
+        format!(
+            "SpotCensor — Активен ({} треков, ошибка синхр.)",
+            sync.resolved_count
+        )
     } else {
         format!("SpotCensor — Активен ({} треков)", sync.resolved_count)
     };
@@ -391,6 +399,13 @@ fn build_status_text(state: &AppState) -> (bool, String, String) {
         "SpotCensor: на паузе".to_string()
     } else if sync.syncing && !sync.ready {
         "SpotCensor: загрузка базы...".to_string()
+    } else if has_err && !sync.ready {
+        "SpotCensor: ошибка синхронизации".to_string()
+    } else if has_err {
+        format!(
+            "SpotCensor: активен ({} треков, ошибка синхр.)",
+            sync.resolved_count
+        )
     } else {
         format!("SpotCensor: активен ({} треков)", sync.resolved_count)
     };
@@ -823,7 +838,7 @@ unsafe fn tray_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     guard.as_mut().and_then(ToastQueue::take_latest)
                 };
                 if let Some(toast) = maybe_toast {
-                    let (icon, logger) = {
+                    let (quiet_mode, icon, state) = {
                         // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
                         let ctx = unsafe { &*ptr };
                         let icon = if ctx.last_enabled.get() {
@@ -831,8 +846,11 @@ unsafe fn tray_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         } else {
                             ctx.icon_paused
                         };
-                        (icon, &ctx.state.logger)
+                        (ctx.state.is_quiet_mode(), icon, Arc::clone(&ctx.state))
                     };
+                    if quiet_mode {
+                        return 0;
+                    }
                     if !show_balloon(
                         hwnd,
                         icon,
@@ -841,7 +859,7 @@ unsafe fn tray_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                         toast.warning,
                         toast.silent,
                     ) {
-                        logger.warn(
+                        state.logger.warn(
                             "Shell_NotifyIconW failed to display Windows toast notification.",
                         );
                     }
@@ -851,9 +869,28 @@ unsafe fn tray_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         }
         WM_TIMER => {
             if wparam == TIMER_REFRESH_ID && !ptr.is_null() {
-                // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
-                let ctx = unsafe { &*ptr };
-                refresh_tray(hwnd, ctx, false);
+                let maybe_update = {
+                    // SAFETY: `ptr` is valid on the UI thread until `WM_NCDESTROY`.
+                    let ctx = unsafe { &*ptr };
+                    let (enabled, _, tooltip) = build_status_text(&ctx.state);
+                    let unchanged =
+                        enabled == ctx.last_enabled.get() && *ctx.last_tooltip.borrow() == tooltip;
+                    if unchanged {
+                        None
+                    } else {
+                        ctx.last_enabled.set(enabled);
+                        *ctx.last_tooltip.borrow_mut() = tooltip.clone();
+                        let icon = if enabled {
+                            ctx.icon_active
+                        } else {
+                            ctx.icon_paused
+                        };
+                        Some((icon, tooltip))
+                    }
+                };
+                if let Some((icon, tooltip)) = maybe_update {
+                    notify_icon(hwnd, NIM_MODIFY, icon, &tooltip);
+                }
             }
             0
         }
@@ -1118,14 +1155,16 @@ pub fn run_tray_loop(state: Arc<AppState>) -> anyhow::Result<()> {
         state_for_check
             .logger
             .warn("Spicetify patch missing in Spotify xpui (Spotify may have updated).");
-        show_balloon(
-            hwnd,
-            initial_icon,
-            "SpotCensor",
-            "Spotify обновился — выберите «Починить патч Spicetify» в меню трея.",
-            true,
-            false,
-        );
+        if !state_for_check.is_quiet_mode() {
+            show_balloon(
+                hwnd,
+                initial_icon,
+                "SpotCensor",
+                "Spotify обновился — выберите «Починить патч Spicetify» в меню трея.",
+                true,
+                false,
+            );
+        }
     }
 
     // SAFETY: starts periodic timer on our message window to refresh tray status.

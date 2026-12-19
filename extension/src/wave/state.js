@@ -136,6 +136,7 @@
   const sessionChannelDelta = new Map();
   const trackMetaByUri = new Map();
   const replacementOrigByUri = new Map();
+  const origToReplacementByUri = new Map();
 
   let waveSessionGen = 0;
   const waveQueueIds = new Set();
@@ -144,9 +145,21 @@
   let pendingWaveRestart = false;
   let pendingStartUri = "";
   let pendingBackTargetUri = "";
+  let pendingBackPlayUri = "";
   let pendingBackTimeout = 0;
 
   window.__spotcensorWaveActive = () => waveSessionActive;
+  window.__spotcensorWaveNavigatingBack = (uri) => {
+    if (!handlingWaveBack && !pendingBackTargetUri) return false;
+    if (uri && (uri === pendingBackTargetUri || uri === pendingBackPlayUri)) return false;
+    return true;
+  };
+  window.__spotcensorWaveHandleStubBack = (origUri) => {
+    if (!waveSessionActive || handlingWaveBack || waveHistoryIndex <= 0) return false;
+    if (!origUri || !origUri.startsWith("spotify:track:")) return false;
+    void goToPreviousWaveTrack({ forcePrevious: true, fromUri: origUri });
+    return true;
+  };
   window.__spotcensorWaveGetTrackMeta = (uri) => {
     if (!uri) return null;
     const m = trackMetaByUri.get(uri);
@@ -159,6 +172,12 @@
           replacementOrigByUri.delete(replacementOrigByUri.keys().next().value);
         }
         replacementOrigByUri.set(replacementUri, origUri);
+        if (origUri.startsWith("spotify:track:")) {
+          if (origToReplacementByUri.size >= 500) {
+            origToReplacementByUri.delete(origToReplacementByUri.keys().next().value);
+          }
+          origToReplacementByUri.set(origUri, replacementUri);
+        }
       }
       if (waveSessionActive) {
         sessionUris.add(replacementUri);
@@ -168,6 +187,33 @@
       }
     }
   };
+
+  async function resolvePlayableWaveUri(canonicalUri) {
+    if (!canonicalUri) return "";
+    const rep = origToReplacementByUri.get(canonicalUri);
+    if (!rep) return canonicalUri;
+    if (rep.startsWith("spotify:track:")) return rep;
+    if (rep.startsWith("spotify:local:")) {
+      const LocalFilesAPI = Spicetify?.Platform?.LocalFilesAPI;
+      if (LocalFilesAPI && typeof LocalFilesAPI.getTracks === "function") {
+        const tracks = await withTimeout(LocalFilesAPI.getTracks(), 250, null);
+        if (Array.isArray(tracks)) {
+          const found = tracks.some(
+            (t) =>
+              t &&
+              t.uri === rep &&
+              !String(t.uri).endsWith(":-1") &&
+              (t.duration?.milliseconds === undefined || Number(t.duration.milliseconds) > 0)
+          );
+          if (found) return rep;
+          origToReplacementByUri.delete(canonicalUri);
+          return canonicalUri;
+        }
+      }
+      return canonicalUri;
+    }
+    return canonicalUri;
+  }
 
   function withTimeout(promise, ms, fallback) {
     return new Promise((resolve) => {

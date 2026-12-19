@@ -39,7 +39,7 @@ jobs:
         run: cargo test --locked
 
       - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Check Spicetify JS syntax
         shell: pwsh

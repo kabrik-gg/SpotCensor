@@ -33,18 +33,197 @@ pub fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-pub fn ensure_real_directory(path: &Path) -> std::io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && !is_reparse_point(&meta) => return Ok(()),
-        Ok(_) => return Err(std::io::Error::other("expected a real data directory")),
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
-        Err(_) => fs::create_dir_all(path)?,
+fn strip_extended_prefix(path: &Path) -> PathBuf {
+    let s = path.as_os_str().to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
     }
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || is_reparse_point(&meta) {
-        return Err(std::io::Error::other("expected a real data directory"));
+}
+
+fn path_starts_with_ci(path: &Path, root: &Path) -> bool {
+    let p = strip_extended_prefix(path);
+    let r = strip_extended_prefix(root);
+    let mut p_comps = p.components();
+    for r_comp in r.components() {
+        let Some(p_comp) = p_comps.next() else {
+            return false;
+        };
+        let p_s = p_comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+        let r_s = r_comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if p_s != r_s {
+            return false;
+        }
+    }
+    true
+}
+
+fn final_path_for_file(file: &File) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED,
+    };
+
+    let handle = file.as_raw_handle();
+    // SAFETY: queries required UTF-16 buffer length for a valid open file handle.
+    let needed =
+        unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, FILE_NAME_NORMALIZED) };
+    if needed == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buf = vec![0u16; (needed as usize).saturating_add(1)];
+    // SAFETY: `buf` has sufficient capacity for the normalized final path.
+    let written = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            FILE_NAME_NORMALIZED,
+        )
+    };
+    if written == 0 || written as usize >= buf.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(
+        &buf[..written as usize],
+    )))
+}
+
+fn verify_existing_ancestors_no_reparse(path: &Path) -> std::io::Result<()> {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if matches!(comp, Component::Normal(_)) {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if !meta.is_dir() || is_reparse_point(&meta) {
+                        return Err(std::io::Error::other("unsafe directory ancestor"));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => return Err(err),
+            }
+        }
     }
     Ok(())
+}
+
+fn verify_real_directory_under(root: &Path, target: &Path) -> std::io::Result<()> {
+    use std::path::Component;
+    let root_meta = fs::symlink_metadata(root)?;
+    if !root_meta.is_dir() || is_reparse_point(&root_meta) {
+        return Err(std::io::Error::other("expected a real root directory"));
+    }
+    verify_existing_ancestors_no_reparse(root)?;
+    let rel = target
+        .strip_prefix(root)
+        .map_err(|_| std::io::Error::other("path escapes allowed directory"))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = fs::symlink_metadata(&cur)?;
+                if !meta.is_dir() || is_reparse_point(&meta) {
+                    return Err(std::io::Error::other("expected a real data directory"));
+                }
+            }
+            _ => return Err(std::io::Error::other("unsafe path component")),
+        }
+    }
+    Ok(())
+}
+
+pub fn ensure_real_directory_under(root: &Path, target: &Path) -> std::io::Result<()> {
+    use std::path::Component;
+    let root_meta = fs::symlink_metadata(root)?;
+    if !root_meta.is_dir() || is_reparse_point(&root_meta) {
+        return Err(std::io::Error::other("expected a real root directory"));
+    }
+    verify_existing_ancestors_no_reparse(root)?;
+    let rel = target
+        .strip_prefix(root)
+        .map_err(|_| std::io::Error::other("path escapes allowed directory"))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.is_dir() && !is_reparse_point(&meta) => continue,
+                    Ok(_) => return Err(std::io::Error::other("expected a real data directory")),
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+                    Err(_) => match fs::create_dir(&cur) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e),
+                    },
+                }
+                let meta = fs::symlink_metadata(&cur)?;
+                if !meta.is_dir() || is_reparse_point(&meta) {
+                    return Err(std::io::Error::other("expected a real data directory"));
+                }
+            }
+            _ => return Err(std::io::Error::other("unsafe path component")),
+        }
+    }
+    Ok(())
+}
+
+pub fn ensure_real_directory(path: &Path) -> std::io::Result<()> {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.is_dir() && !is_reparse_point(&meta) => continue,
+            Ok(_) => return Err(std::io::Error::other("expected a real data directory")),
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+            Err(_) => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            },
+        }
+        let meta = fs::symlink_metadata(&cur)?;
+        if !meta.is_dir() || is_reparse_point(&meta) {
+            return Err(std::io::Error::other("expected a real data directory"));
+        }
+    }
+    Ok(())
+}
+
+pub fn open_regular_file_under(root: &Path, path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing file directory"))?;
+    verify_real_directory_under(root, parent)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || is_reparse_point(&meta) {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    let canonical_root = fs::canonicalize(root)?;
+    let final_path = final_path_for_file(&file)?;
+    if !path_starts_with_ci(&final_path, &canonical_root) {
+        return Err(std::io::Error::other("file escapes allowed directory"));
+    }
+    Ok(file)
 }
 
 pub fn open_regular_file(path: &Path) -> std::io::Result<File> {
@@ -53,6 +232,7 @@ pub fn open_regular_file(path: &Path) -> std::io::Result<File> {
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("missing file directory"))?;
+    verify_existing_ancestors_no_reparse(parent)?;
     let directory = fs::symlink_metadata(parent)?;
     if !directory.is_dir() || is_reparse_point(&directory) {
         return Err(std::io::Error::other("unsafe file directory"));
@@ -64,6 +244,11 @@ pub fn open_regular_file(path: &Path) -> std::io::Result<File> {
     let meta = file.metadata()?;
     if !meta.is_file() || is_reparse_point(&meta) {
         return Err(std::io::Error::other("expected a regular file"));
+    }
+    let canonical_parent = fs::canonicalize(parent)?;
+    let final_path = final_path_for_file(&file)?;
+    if !path_starts_with_ci(&final_path, &canonical_parent) {
+        return Err(std::io::Error::other("file escapes parent directory"));
     }
     Ok(file)
 }
@@ -84,14 +269,9 @@ impl AppPaths {
         let staging_dir = base_dir.join("Staging");
         let lyrics_dir = base_dir.join("Lyrics");
         let custom_dir = base_dir.join("Custom");
-        for path in [
-            &base_dir,
-            &tracks_dir,
-            &staging_dir,
-            &lyrics_dir,
-            &custom_dir,
-        ] {
-            ensure_real_directory(path)?;
+        ensure_real_directory(&base_dir)?;
+        for path in [&tracks_dir, &staging_dir, &lyrics_dir, &custom_dir] {
+            ensure_real_directory_under(&base_dir, path)?;
         }
         Ok(Self {
             db_cache_path: base_dir.join("db_cache.json"),
@@ -326,11 +506,15 @@ pub fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Spot
 }
 
 fn rotate_log_if_needed(path: &Path) {
-    if let Ok(meta) = fs::metadata(path) {
-        if meta.len() > MAX_LOG_BYTES {
-            let backup = path.with_extension("log.1");
-            let _ = replace_file_atomic(path, &backup);
-        }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_file() || is_reparse_point(&meta) {
+        return;
+    }
+    if meta.len() > MAX_LOG_BYTES {
+        let backup = path.with_extension("log.1");
+        let _ = replace_file_atomic(path, &backup);
     }
 }
 
@@ -369,12 +553,24 @@ impl Logger {
         let safe_level = sanitize_log_text(level, 16);
         let safe_msg = sanitize_log_text(msg, MAX_LOG_LINE_CHARS);
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        if let Some(parent) = self.path.parent() {
+            if verify_existing_ancestors_no_reparse(parent).is_err() {
+                return;
+            }
+        }
         if let Ok(mut f) = OpenOptions::new()
             .create(true)
             .append(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&self.path)
         {
-            let _ = writeln!(f, "[{ts}] [{safe_level}] {safe_msg}");
+            if let Ok(meta) = f.metadata() {
+                if meta.is_file() && !is_reparse_point(&meta) {
+                    let _ = writeln!(f, "[{ts}] [{safe_level}] {safe_msg}");
+                }
+            }
         }
     }
 
@@ -472,5 +668,29 @@ mod tests {
         assert_eq!(result["payload"].as_str().unwrap(), "x".repeat(4096));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn directory_and_file_under_helpers_enforce_root_containment() {
+        let base = std::env::temp_dir().join(format!(
+            "spotcensor-under-{}",
+            crate::ipc::random_key().unwrap()
+        ));
+        let root = base.join("root");
+        let other = base.join("other");
+        ensure_real_directory(&root).unwrap();
+        ensure_real_directory(&other).unwrap();
+
+        let sub = root.join("sub");
+        ensure_real_directory_under(&root, &sub).unwrap();
+        let inside_file = sub.join("ok.txt");
+        fs::write(&inside_file, b"ok").unwrap();
+        let outside_file = other.join("nope.txt");
+        fs::write(&outside_file, b"nope").unwrap();
+
+        assert!(open_regular_file_under(&root, &inside_file).is_ok());
+        assert!(ensure_real_directory_under(&root, &other).is_err());
+        assert!(open_regular_file_under(&root, &outside_file).is_err());
+        fs::remove_dir_all(&base).unwrap();
     }
 }

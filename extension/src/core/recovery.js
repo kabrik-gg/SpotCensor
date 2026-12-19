@@ -82,6 +82,11 @@
                 Spicetify.Player.play();
             }
             if (swapped) {
+                if (uri.startsWith("spotify:track:")) {
+                    lastSwappedOrigUri = uri;
+                    lastSwappedLocalUri = localTrack.uri;
+                    lastSeenUri = localTrack.uri;
+                }
                 recordReplacement(candidate, prepRes.ymId);
                 extLog("info", `Recovered unavailable track via SpotCensor DB/Custom: ${label || uri} -> ${localTrack.uri}`);
                 notify(`SpotCensor: включена локальная версия (${label || title})`);
@@ -164,6 +169,11 @@
                 Spicetify.Player.play();
             }
             if (swapped) {
+                if (uri.startsWith("spotify:track:")) {
+                    lastSwappedOrigUri = uri;
+                    lastSwappedLocalUri = localTrack.uri;
+                    lastSeenUri = localTrack.uri;
+                }
                 recordReplacement(candidate, res.ymId);
                 extLog(
                     "info",

@@ -120,56 +120,62 @@ $sourceRoot = (Resolve-Path -LiteralPath $VendorBundle).Path
 if ((Get-Item -LiteralPath $sourceRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
     throw 'Vendor bundle must be a real directory.'
 }
-foreach ($name in $allowed) {
-    $source = Join-Path $sourceRoot $name
-    $item = Get-Item -LiteralPath $source -Force
-    if ($item.PSIsContainer) { throw "Expected a vendor file: $name" }
-    for ($entry = $item; $entry.FullName -ne $sourceRoot;) {
-        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Vendor file traverses a reparse point: $name"
+try {
+    foreach ($name in $allowed) {
+        $source = Join-Path $sourceRoot $name
+        $item = Get-Item -LiteralPath $source -Force
+        if ($item.PSIsContainer) { throw "Expected a vendor file: $name" }
+        for ($entry = $item; $entry.FullName -ne $sourceRoot;) {
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Vendor file traverses a reparse point: $name"
+            }
+            $entry = Get-Item -LiteralPath (Split-Path -Parent $entry.FullName) -Force
         }
-        $entry = Get-Item -LiteralPath (Split-Path -Parent $entry.FullName) -Force
+        $target = Join-Path $bundleDir $name
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        Copy-Item -LiteralPath $source -Destination $target
     }
-    $target = Join-Path $bundleDir $name
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-    Copy-Item -LiteralPath $source -Destination $target
-}
-Write-Host "[Build] Staged $($allowed.Count) vendor files from the build bundle."
+    Write-Host "[Build] Staged $($allowed.Count) vendor files from the build bundle."
 
-$iscc = $null
-$isccCmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-if ($isccCmd) {
-    $iscc = $isccCmd.Source
-} else {
-    foreach ($candidate in @(
-        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
-        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-        "C:\Program Files\Inno Setup 6\ISCC.exe"
-    )) {
-        if ($candidate -and (Test-Path $candidate)) {
-            $iscc = $candidate
-            break
+    $iscc = $null
+    $isccCmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($isccCmd) {
+        $iscc = $isccCmd.Source
+    } else {
+        foreach ($candidate in @(
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+        )) {
+            if ($candidate -and (Test-Path $candidate)) {
+                $iscc = $candidate
+                break
+            }
         }
     }
-}
-if (-not $iscc) {
-    throw "ISCC.exe (Inno Setup 6) not found"
-}
+    if (-not $iscc) {
+        throw "ISCC.exe (Inno Setup 6) not found"
+    }
 
-$issPath = Join-Path $PSScriptRoot "installer\SpotCensor.iss"
-# Ensure SpotCensor.iss has UTF-8 BOM so Inno Setup parses Cyrillic messages cleanly
-$issBytes = [System.IO.File]::ReadAllBytes($issPath)
-if ($issBytes.Length -lt 3 -or $issBytes[0] -ne 0xEF -or $issBytes[1] -ne 0xBB -or $issBytes[2] -ne 0xBF) {
-    $text = [System.Text.Encoding]::UTF8.GetString($issBytes)
-    [System.IO.File]::WriteAllText($issPath, $text, [System.Text.UTF8Encoding]::new($true))
-}
+    $issPath = Join-Path $PSScriptRoot "installer\SpotCensor.iss"
+    # Ensure SpotCensor.iss has UTF-8 BOM so Inno Setup parses Cyrillic messages cleanly
+    $issBytes = [System.IO.File]::ReadAllBytes($issPath)
+    if ($issBytes.Length -lt 3 -or $issBytes[0] -ne 0xEF -or $issBytes[1] -ne 0xBB -or $issBytes[2] -ne 0xBF) {
+        $text = [System.Text.Encoding]::UTF8.GetString($issBytes)
+        [System.IO.File]::WriteAllText($issPath, $text, [System.Text.UTF8Encoding]::new($true))
+    }
 
-Write-Host "[Build] Compiling installer with $iscc..." -ForegroundColor Cyan
-New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
-$OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
-& $iscc "/O$OutputDirectory" "/DSpotBundle=$BundleDir" "/DMyAppVersion=$version" "/DMyAppNumericVersion=$numericVersion" $issPath
-if ($LASTEXITCODE -ne 0) {
-    throw "ISCC.exe failed ($LASTEXITCODE)"
+    Write-Host "[Build] Compiling installer with $iscc..." -ForegroundColor Cyan
+    New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+    $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
+    & $iscc "/O$OutputDirectory" "/DSpotBundle=$BundleDir" "/DMyAppVersion=$version" "/DMyAppNumericVersion=$numericVersion" $issPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "ISCC.exe failed ($LASTEXITCODE)"
+    }
+} finally {
+    if (Test-Path -LiteralPath $bundleDir) {
+        Remove-Item -LiteralPath $bundleDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $setupExe = Join-Path $OutputDirectory "SpotCensor_Setup_$version.exe"

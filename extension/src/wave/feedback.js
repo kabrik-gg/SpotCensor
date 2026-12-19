@@ -95,7 +95,7 @@
       }
       candidatePool = [];
       renderHeroState();
-      if (waveSessionActive) {
+      if (waveSessionActive || waveBusy) {
         await startWave(true);
       }
     } catch (_) {
@@ -132,8 +132,8 @@
 
   async function handleLike() {
     const track = getCurrentPlayerTrack();
-    if (trackedWaveItem?.track.canonicalUri === track.canonicalUri) trackedWaveItem.explicit = true;
     if (!track) return;
+    if (trackedWaveItem?.track.canonicalUri === track.canonicalUri) trackedWaveItem.explicit = true;
     lastActionTrack = { uri: track.canonicalUri, state: "like" };
     const meta = trackMetaByUri.get(track.canonicalUri);
     const artistKey = meta?.artistKey || normalizeText(extractPrimaryArtist(track.artist));
@@ -162,7 +162,16 @@
   async function handleDislike() {
     const track = getCurrentPlayerTrack();
     if (!track) return;
-    if (trackedWaveItem?.track.canonicalUri === track.canonicalUri) trackedWaveItem.explicit = true;
+    if (trackedWaveItem?.track.canonicalUri === track.canonicalUri) {
+      if (trackedWaveItem.explicit === "dislike") return;
+      trackedWaveItem.explicit = "dislike";
+    } else if (
+      lastActionTrack &&
+      lastActionTrack.uri === track.canonicalUri &&
+      lastActionTrack.state === "dislike"
+    ) {
+      return;
+    }
     const evaluated = trackedWaveItem;
     lastActionTrack = { uri: track.canonicalUri, state: "dislike" };
     const meta = trackMetaByUri.get(track.canonicalUri);

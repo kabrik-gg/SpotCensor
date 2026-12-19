@@ -27,6 +27,8 @@
     let lastBackIntentAt = 0;
     let tempBypassUri = "";
     let tempBypassUntil = 0;
+    window.__spotcensorIsTempBypassed = (uri) =>
+        Boolean(uri && uri === tempBypassUri && Date.now() < tempBypassUntil);
 
     function notify(message, isError = false) {
         if (isError) {

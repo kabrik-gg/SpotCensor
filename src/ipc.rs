@@ -43,6 +43,20 @@ pub fn matches_key(expected: &str, provided: &str) -> bool {
 }
 
 pub fn installation_key(paths: &AppPaths) -> Result<Option<String>> {
+    match read_installation_key(paths)? {
+        KeyState::Valid(key) => Ok(Some(key)),
+        KeyState::Missing => Ok(None),
+        KeyState::InvalidContent => bail!("Invalid SpotCensor installation key"),
+    }
+}
+
+enum KeyState {
+    Valid(String),
+    Missing,
+    InvalidContent,
+}
+
+fn read_installation_key(paths: &AppPaths) -> Result<KeyState> {
     let path = paths.settings_path.with_file_name("ipc-key");
     use std::io::Read;
     let read = (|| {
@@ -53,9 +67,11 @@ pub fn installation_key(paths: &AppPaths) -> Result<Option<String>> {
         Ok::<_, std::io::Error>(key)
     })();
     match read {
-        Ok(key) if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(Some(key)),
-        Ok(_) => bail!("Invalid SpotCensor installation key"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(key) if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Ok(KeyState::Valid(key))
+        }
+        Ok(_) => Ok(KeyState::InvalidContent),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KeyState::Missing),
         Err(e) => Err(e.into()),
     }
 }
@@ -71,9 +87,11 @@ pub fn provision_extensions(paths: &AppPaths, source: &Path, destination: &Path)
         bail!("SpotCensor extension templates are missing their installation key placeholder");
     }
 
-    let key = match installation_key(paths)? {
-        Some(key) => key,
-        None => {
+    crate::config::ensure_real_directory(destination)?;
+
+    let key = match read_installation_key(paths)? {
+        KeyState::Valid(key) => key,
+        KeyState::Missing | KeyState::InvalidContent => {
             let key = random_key()?;
             let path = paths.settings_path.with_file_name("ipc-key");
             write_bytes_atomic(&paths.staging_dir, &path, key.as_bytes())?;
@@ -92,9 +110,9 @@ pub fn provision_current_installation(paths: &AppPaths) -> Result<()> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().context("Missing application directory")?;
     let roaming = std::env::var_os("APPDATA").context("APPDATA is unavailable")?;
-    let destination = std::path::PathBuf::from(roaming)
-        .join("spicetify")
-        .join("Extensions");
+    let roaming_path = std::path::PathBuf::from(roaming);
+    let destination = roaming_path.join("spicetify").join("Extensions");
+    crate::config::ensure_real_directory_under(&roaming_path, &destination)?;
     provision_extensions(paths, &dir.join("extension"), &destination)
 }
 
@@ -118,9 +136,14 @@ mod tests {
         assert!(matches_key(&key, &key));
         assert!(!matches_key(&key, &random_key().unwrap()));
         assert!(!matches_key(&key, "1"));
+        // Corrupt regular ipc-key file should be regenerated on provision.
+        fs::write(paths.settings_path.with_file_name("ipc-key"), b"bad\r\n").unwrap();
         provision_extensions(&paths, &source, &target).unwrap();
+        let regenerated = installation_key(&paths).unwrap().unwrap();
+        assert_eq!(regenerated.len(), 64);
+        assert_ne!(regenerated, key);
         for name in EXTENSIONS {
-            assert!(fs::read_to_string(target.join(name)).unwrap() == key);
+            assert_eq!(fs::read_to_string(target.join(name)).unwrap(), regenerated);
             assert_eq!(fs::read_to_string(source.join(name)).unwrap(), MARKER);
         }
         fs::remove_dir_all(root).unwrap();

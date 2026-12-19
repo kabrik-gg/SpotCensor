@@ -36,13 +36,62 @@
       pendingStartUri = "";
     }
 
-    if (pendingBackTargetUri && current && current.canonicalUri === pendingBackTargetUri) {
+    if (
+      pendingBackTargetUri &&
+      current &&
+      (current.canonicalUri === pendingBackTargetUri ||
+        replacementOrigByUri.get(current.rawUri) === pendingBackTargetUri ||
+        (pendingBackPlayUri && current.rawUri === pendingBackPlayUri))
+    ) {
       pendingBackTargetUri = "";
+      pendingBackPlayUri = "";
       handlingWaveBack = false;
       if (pendingBackTimeout) {
         clearTimeout(pendingBackTimeout);
         pendingBackTimeout = 0;
       }
+    }
+
+    const prevIsReplacementOfCurrent = Boolean(
+      prev?.track &&
+      current &&
+      prev.track.rawUri !== current.rawUri &&
+      current.rawUri.startsWith("spotify:track:") &&
+      (replacementOrigByUri.get(prev.track.rawUri) === current.rawUri ||
+        (prev.track.rawUri.startsWith("spotify:local:") && prev.track.canonicalUri === current.rawUri))
+    );
+    const currentTempBypassed = Boolean(
+      current &&
+      typeof window.__spotcensorIsTempBypassed === "function" &&
+      window.__spotcensorIsTempBypassed(current.rawUri)
+    );
+    const currentRowClicked = Boolean(
+      current &&
+      typeof window.__spotcensorWasTrackRowClicked === "function" &&
+      window.__spotcensorWasTrackRowClicked(current.rawUri)
+    );
+
+    if (
+      waveSessionActive &&
+      !navigatingWaveHistory &&
+      !handlingWaveBack &&
+      prevIsReplacementOfCurrent &&
+      !currentTempBypassed &&
+      !currentRowClicked
+    ) {
+      if (waveHistoryIndex > 0) {
+        void goToPreviousWaveTrack({ forcePrevious: true, fromUri: current.rawUri });
+        renderHeroState();
+        return;
+      }
+      trackedWaveItem = {
+        ...prev,
+        accumulatedPlayMs: getTrackedElapsedMs(prev, now),
+        track: current,
+        playingSince: Spicetify?.Player?.isPlaying?.() ? now : 0,
+      };
+      renderHeroState();
+      return;
     }
 
     const isSameTrackSwap = Boolean(
@@ -156,7 +205,45 @@
 
     if (matchesSession) {
       sessionUris.add(current.canonicalUri);
-      if (!isHistoryJump) {
+      const nativeBackToContextRoot = Boolean(
+        !isHistoryJump &&
+        !handlingWaveBack &&
+        waveContextUri &&
+        waveHistory.length > 1 &&
+        waveHistoryIndex >= 1 &&
+        current.canonicalUri === waveContextUri &&
+        prev?.track &&
+        prev.track.canonicalUri !== waveContextUri &&
+        queuedWaveUris[0] !== waveContextUri &&
+        !currentRowClicked &&
+        (Boolean(Spicetify?.Player?.isPlaying?.()) || getRealUpcomingQueueCount() > 0)
+      );
+      if (nativeBackToContextRoot) {
+        if (waveHistoryIndex >= 2) {
+          void goToPreviousWaveTrack({ forcePrevious: true, fromUri: prev.track.canonicalUri });
+          renderHeroState();
+          return;
+        }
+        if (origToReplacementByUri.has(waveContextUri) && current.rawUri === waveContextUri) {
+          void goToPreviousWaveTrack({ forcePrevious: true, fromUri: prev.track.canonicalUri });
+          renderHeroState();
+          return;
+        }
+        waveHistoryIndex = 0;
+        returnedViaBack = true;
+        const head = findFirstRealQueueItem(Spicetify?.Queue?.nextTracks);
+        if (
+          prev.track.canonicalUri.startsWith("spotify:track:") &&
+          (!head || head.uri !== prev.track.canonicalUri)
+        ) {
+          const gen = waveSessionGen;
+          setTimeout(() => {
+            if (gen === waveSessionGen && waveSessionActive) {
+              void addTracksToSpotifyQueue([{ uri: prev.track.canonicalUri }]).catch(() => {});
+            }
+          }, 250);
+        }
+      } else if (!isHistoryJump) {
         const idx = queuedWaveUris.indexOf(current.canonicalUri);
         if (idx !== -1) {
           queuedWaveUris = queuedWaveUris.slice(idx + 1);
@@ -228,6 +315,13 @@
         waveHistoryIndex = -1;
         waveContextUri = "";
         pendingStartUri = "";
+        pendingBackTargetUri = "";
+        pendingBackPlayUri = "";
+        handlingWaveBack = false;
+        if (pendingBackTimeout) {
+          clearTimeout(pendingBackTimeout);
+          pendingBackTimeout = 0;
+        }
         navigatingWaveHistory = false;
       }
     }

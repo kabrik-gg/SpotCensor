@@ -71,6 +71,7 @@
         inst.handleDisplaySnack = wrappedHandleDisplaySnack;
         realSnackbarInstance = inst;
         snackbarPatchInstalled = true;
+        if (snackbarProtoPatched) disconnectSnackbarDomObserver();
         extLog("info", "Patched live SnackbarProvider instance");
         return true;
     }
@@ -212,7 +213,18 @@
         }
     }
 
+    let snackbarDomObserver = null;
+
+    function disconnectSnackbarDomObserver() {
+        if (snackbarDomObserver) {
+            snackbarDomObserver.disconnect();
+            snackbarDomObserver = null;
+        }
+    }
+
     function installSnackbarDomObserver() {
+        if (snackbarPatchInstalled && snackbarProtoPatched) return;
+        if (snackbarDomObserver) return;
         if (!document.body || typeof MutationObserver !== "function") return;
         const selector = '.notistack-Snackbar, [role="alert"], #notistack-snackbar';
         const looksLikeSnackbarRoot = (el) => {
@@ -228,7 +240,10 @@
             );
         };
         const observer = new MutationObserver((mutations) => {
-            if (snackbarPatchInstalled && snackbarProtoPatched) return;
+            if (snackbarPatchInstalled && snackbarProtoPatched) {
+                disconnectSnackbarDomObserver();
+                return;
+            }
             for (const m of mutations) {
                 for (const node of m.addedNodes) {
                     if (!node || node.nodeType !== 1 || !looksLikeSnackbarRoot(node)) continue;
@@ -244,6 +259,7 @@
                 }
             }
         });
+        snackbarDomObserver = observer;
         observer.observe(document.body, { childList: true, subtree: true });
     }
 

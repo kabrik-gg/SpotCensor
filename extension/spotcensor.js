@@ -29,6 +29,8 @@
     let lastBackIntentAt = 0;
     let tempBypassUri = "";
     let tempBypassUntil = 0;
+    window.__spotcensorIsTempBypassed = (uri) =>
+        Boolean(uri && uri === tempBypassUri && Date.now() < tempBypassUntil);
 
     function notify(message, isError = false) {
         if (isError) {
@@ -282,6 +284,8 @@
             let rescanTimer = null;
             let poller = null;
 
+            let onUpdate = null;
+
             const finish = (found) => {
                 if (done) return;
                 done = true;
@@ -291,21 +295,26 @@
                 if (typeof unsub === "function") {
                     try { unsub(); } catch (_) {}
                 }
+                if (onUpdate && events && typeof events.removeListener === "function") {
+                    try { events.removeListener("update", onUpdate); } catch (_) {}
+                }
                 resolve(found);
             };
 
             const check = async () => {
+                if (done) return;
                 try {
                     const found = await findLocalTrack(localTitle, localArtist, album, durationMs);
-                    if (found) finish(found);
+                    if (!done && found) finish(found);
                 } catch (_) {}
             };
 
             if (events && typeof events.addListener === "function") {
                 try {
-                    unsub = events.addListener("update", () => {
-                        void check();
-                    });
+                    onUpdate = () => {
+                        if (!done) void check();
+                    };
+                    unsub = events.addListener("update", onUpdate);
                 } catch (_) {}
             }
 
@@ -522,7 +531,8 @@
             }
         }
 
-        return { uri: "", title, artists, album: null, durationMs };
+        const uri = titleEl ? extractTrackUriFromHref(titleEl.getAttribute("href")) : "";
+        return { uri, title, artists, album: null, durationMs };
     }
 
     async function sendPrefetchBatch(items) {
@@ -635,16 +645,44 @@
         if (meta.uri === tempBypassUri && now < tempBypassUntil) {
             return;
         }
+        if (
+            typeof window.__spotcensorWaveNavigatingBack === "function" &&
+            window.__spotcensorWaveNavigatingBack(meta.uri)
+        ) {
+            return;
+        }
 
         const waveActive =
             typeof window.__spotcensorWaveActive === "function" &&
             window.__spotcensorWaveActive();
-        if (!waveActive && prevSeenUri === lastSwappedLocalUri && meta.uri === lastSwappedOrigUri) {
+        const prevWasReplacementOfCurrent = Boolean(
+            prevSeenUri &&
+            prevSeenUri !== meta.uri &&
+            ((prevSeenUri === lastSwappedLocalUri && meta.uri === lastSwappedOrigUri) ||
+                (prevSeenUri.startsWith("spotify:local:") && resolveOriginalUri(prevSeenUri) === meta.uri))
+        );
+        const userClickedThisRow = Boolean(
+            lastClickedRowTrack &&
+            lastClickedRowTrack.uri === meta.uri &&
+            now - lastClickedRowTrack.at < 2500
+        );
+        if (waveActive && prevWasReplacementOfCurrent && !userClickedThisRow) {
+            if (
+                typeof window.__spotcensorWaveHandleStubBack === "function" &&
+                window.__spotcensorWaveHandleStubBack(meta.uri)
+            ) {
+                return;
+            }
+        }
+        if (!waveActive && prevWasReplacementOfCurrent && !userClickedThisRow) {
             const qNext = findFirstRealQueueItem(
                 Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks) ? Spicetify.Queue.nextTracks : null
             );
             const qNextUri = (qNext && qNext.uri) || "";
-            if (now - lastBackIntentAt < 1800 || qNextUri === lastSwappedLocalUri) {
+            const wasScheduledNext = Boolean(
+                currentQueueSnapshot[0] && currentQueueSnapshot[0].uri === meta.uri
+            );
+            if (now - lastBackIntentAt < 2500 || qNextUri === prevSeenUri || !wasScheduledNext) {
                 lastSwappedOrigUri = "";
                 lastSwappedLocalUri = "";
                 extLog("info", "Skipped back past censored stub");
@@ -658,7 +696,7 @@
             }
         }
 
-        if (meta.uri === lastHandledUri && now - lastHandledAt < 3000) {
+        if (meta.uri === lastHandledUri && prevSeenUri === meta.uri && now - lastHandledAt < 3000) {
             return;
         }
 
@@ -679,7 +717,10 @@
         }
 
         const isStillCurrent = () =>
-            enabled && opId === currentOpId && getCurrentPlayingUri() === meta.uri;
+            enabled &&
+            opId === currentOpId &&
+            getCurrentPlayingUri() === meta.uri &&
+            !(typeof window.__spotcensorWaveNavigatingBack === "function" && window.__spotcensorWaveNavigatingBack(meta.uri));
         if (!isStillCurrent()) return;
 
         void prefetchUpcoming();
@@ -739,6 +780,8 @@
                 );
                 const ok = await playReplacementTrackUri(explicitRelink.uri, isStillCurrent);
                 if (ok) {
+                    lastSwappedOrigUri = meta.uri;
+                    lastSwappedLocalUri = explicitRelink.uri;
                     notify(`SpotCensor: включена explicit-версия (${label})`);
                     return;
                 }
@@ -839,6 +882,11 @@
                 extLog("info", `Local track found in ${indexMs}ms (prepare ${prepMs}ms): ${localTrack.uri}`);
                 rememberOriginalTrackId(localTrack.uri, meta.uri, meta.title, meta.artists.join(", "));
                 rememberOriginalCoverUrl(localTrack.uri, meta.title, meta.artists.join(", "), origCoverUrl);
+                if (typeof window.__spotcensorWaveRegisterReplacement === "function") {
+                    try {
+                        window.__spotcensorWaveRegisterReplacement(meta.uri, localTrack.uri);
+                    } catch (_) {}
+                }
                 const swapped = await swapToLocalTrack(localTrack.uri, isStillCurrent);
                 extLog(swapped ? "info" : "warn", `Swap ${swapped ? "succeeded" : "did not verify"} for ${localTrack.uri}`);
                 if (swapped) {
@@ -1339,7 +1387,14 @@
         if (item && item.uri === uri) {
             const md = item.metadata || {};
             title = stripSuffix(item.name || md.title || "");
-            artist = (item.artists && item.artists[0] && item.artists[0].name) || md.artist_name || "";
+            const joined = Array.isArray(item.artists)
+                ? item.artists.map((a) => a && a.name).filter(Boolean).join(", ")
+                : "";
+            const firstArtist = (item.artists && item.artists[0] && item.artists[0].name) || "";
+            artist = joined || md.artist_name || "";
+            const origId = getOriginalTrackId(uri, title, artist)
+                || (firstArtist && firstArtist !== artist ? getOriginalTrackId(uri, title, firstArtist) : "");
+            return origId ? `spotify:track:${origId}` : "";
         }
         const origId = getOriginalTrackId(uri, title, artist);
         return origId ? `spotify:track:${origId}` : "";
@@ -1440,6 +1495,8 @@
     let lastPlayerState = null;
     let lastRawError = null;
     let lastClickedRowTrack = null;
+    window.__spotcensorWasTrackRowClicked = (uri) =>
+        Boolean(uri && lastClickedRowTrack && lastClickedRowTrack.uri === uri && Date.now() - lastClickedRowTrack.at < 2500);
     let lastPlayIntent = null;
     let lastSkipDirection = null;
     let lastAutoSkippedTrack = null;
@@ -2177,12 +2234,28 @@
                     : [];
                 const normTArtists = tArtists.map((a) => normalizeText(a)).filter(Boolean);
 
+                const hasTokenSeq = (haystack, needle) => {
+                    const ht = haystack.split(" ").filter(Boolean);
+                    const nt = needle.split(" ").filter(Boolean);
+                    if (nt.length === 0 || nt.length > ht.length) return false;
+                    for (let i = 0; i <= ht.length - nt.length; i++) {
+                        let ok = true;
+                        for (let j = 0; j < nt.length; j++) {
+                            if (ht[i + j] !== nt[j]) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) return true;
+                    }
+                    return false;
+                };
                 if (normOrigArtists.length > 0) {
                     const artistMatched = normTArtists.some((ta) =>
                         normOrigArtists.some(
                             (oa) =>
                                 ta === oa ||
-                                (ta.length >= 3 && oa.length >= 3 && (ta.includes(oa) || oa.includes(ta)))
+                                (ta.length >= 3 && oa.length >= 3 && (hasTokenSeq(ta, oa) || hasTokenSeq(oa, ta)))
                         )
                     );
                     if (!artistMatched) continue;
@@ -2318,6 +2391,11 @@
                 Spicetify.Player.play();
             }
             if (swapped) {
+                if (uri.startsWith("spotify:track:")) {
+                    lastSwappedOrigUri = uri;
+                    lastSwappedLocalUri = localTrack.uri;
+                    lastSeenUri = localTrack.uri;
+                }
                 recordReplacement(candidate, prepRes.ymId);
                 extLog("info", `Recovered unavailable track via SpotCensor DB/Custom: ${label || uri} -> ${localTrack.uri}`);
                 notify(`SpotCensor: включена локальная версия (${label || title})`);
@@ -2400,6 +2478,11 @@
                 Spicetify.Player.play();
             }
             if (swapped) {
+                if (uri.startsWith("spotify:track:")) {
+                    lastSwappedOrigUri = uri;
+                    lastSwappedLocalUri = localTrack.uri;
+                    lastSeenUri = localTrack.uri;
+                }
                 recordReplacement(candidate, res.ymId);
                 extLog(
                     "info",
@@ -2717,6 +2800,7 @@
         inst.handleDisplaySnack = wrappedHandleDisplaySnack;
         realSnackbarInstance = inst;
         snackbarPatchInstalled = true;
+        if (snackbarProtoPatched) disconnectSnackbarDomObserver();
         extLog("info", "Patched live SnackbarProvider instance");
         return true;
     }
@@ -2858,7 +2942,18 @@
         }
     }
 
+    let snackbarDomObserver = null;
+
+    function disconnectSnackbarDomObserver() {
+        if (snackbarDomObserver) {
+            snackbarDomObserver.disconnect();
+            snackbarDomObserver = null;
+        }
+    }
+
     function installSnackbarDomObserver() {
+        if (snackbarPatchInstalled && snackbarProtoPatched) return;
+        if (snackbarDomObserver) return;
         if (!document.body || typeof MutationObserver !== "function") return;
         const selector = '.notistack-Snackbar, [role="alert"], #notistack-snackbar';
         const looksLikeSnackbarRoot = (el) => {
@@ -2874,7 +2969,10 @@
             );
         };
         const observer = new MutationObserver((mutations) => {
-            if (snackbarPatchInstalled && snackbarProtoPatched) return;
+            if (snackbarPatchInstalled && snackbarProtoPatched) {
+                disconnectSnackbarDomObserver();
+                return;
+            }
             for (const m of mutations) {
                 for (const node of m.addedNodes) {
                     if (!node || node.nodeType !== 1 || !looksLikeSnackbarRoot(node)) continue;
@@ -2890,6 +2988,7 @@
                 }
             }
         });
+        snackbarDomObserver = observer;
         observer.observe(document.body, { childList: true, subtree: true });
     }
 
@@ -3176,15 +3275,15 @@
             "SpotCensor: найти оригинал (SoundCloud)",
             async (uris) => {
                 const op = currentOpId;
-                const targetUri = uris[0];
+                const targetUri = resolveOriginalUri(uris[0]);
                 if (!targetUri) return;
                 let candidate = null;
                 const currentItem = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
-                if (currentItem && currentItem.uri === targetUri) {
+                if (currentItem && (currentItem.uri === uris[0] || currentItem.uri === targetUri)) {
                     const meta = extractTrackMeta(currentItem);
                     if (meta) {
                         candidate = {
-                            uri: meta.uri,
+                            uri: targetUri,
                             title: meta.title,
                             artist: meta.artists.join(", "),
                             album: meta.album || "",
@@ -3223,12 +3322,14 @@
                         : "SpotCensor: не удалось включить оригинал с SoundCloud", true);
                 }
             },
-            isTrackUri
+            hasOriginalUri
         ).register();
 
         new Spicetify.ContextMenu.Item(
             "SpotCensor: выбрать файл из Custom",
-            async ([uri]) => {
+            async (uris) => {
+                const uri = resolveOriginalUri(uris[0]);
+                if (!uri) return;
                 const name = window.prompt("Имя файла MP3 или M4A в Custom. Пустая строка сбрасывает привязку.");
                 if (name === null) return;
                 try {
@@ -3238,13 +3339,14 @@
                     Spicetify.showNotification("Не удалось сохранить привязку. Проверьте имя файла.", true);
                 }
             },
-            isTrackUri
+            hasOriginalUri
         ).register();
 
         new Spicetify.ContextMenu.Item(
             "SpotCensor: имя файла для Custom",
             async (uris) => {
-                const id = uris[0].split(":")[2] || "";
+                const targetUri = resolveOriginalUri(uris[0]);
+                const id = targetUri.split(":")[2] || "";
                 if (!id) return;
                 const fileName = `${id}.mp3`;
                 try {
@@ -3256,7 +3358,7 @@
                     Spicetify.showNotification(`Имя файла: ${fileName}`);
                 }
             },
-            isTrackUri
+            hasOriginalUri
         ).register();
 
         new Spicetify.ContextMenu.Item(

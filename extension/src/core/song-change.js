@@ -28,16 +28,44 @@
         if (meta.uri === tempBypassUri && now < tempBypassUntil) {
             return;
         }
+        if (
+            typeof window.__spotcensorWaveNavigatingBack === "function" &&
+            window.__spotcensorWaveNavigatingBack(meta.uri)
+        ) {
+            return;
+        }
 
         const waveActive =
             typeof window.__spotcensorWaveActive === "function" &&
             window.__spotcensorWaveActive();
-        if (!waveActive && prevSeenUri === lastSwappedLocalUri && meta.uri === lastSwappedOrigUri) {
+        const prevWasReplacementOfCurrent = Boolean(
+            prevSeenUri &&
+            prevSeenUri !== meta.uri &&
+            ((prevSeenUri === lastSwappedLocalUri && meta.uri === lastSwappedOrigUri) ||
+                (prevSeenUri.startsWith("spotify:local:") && resolveOriginalUri(prevSeenUri) === meta.uri))
+        );
+        const userClickedThisRow = Boolean(
+            lastClickedRowTrack &&
+            lastClickedRowTrack.uri === meta.uri &&
+            now - lastClickedRowTrack.at < 2500
+        );
+        if (waveActive && prevWasReplacementOfCurrent && !userClickedThisRow) {
+            if (
+                typeof window.__spotcensorWaveHandleStubBack === "function" &&
+                window.__spotcensorWaveHandleStubBack(meta.uri)
+            ) {
+                return;
+            }
+        }
+        if (!waveActive && prevWasReplacementOfCurrent && !userClickedThisRow) {
             const qNext = findFirstRealQueueItem(
                 Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks) ? Spicetify.Queue.nextTracks : null
             );
             const qNextUri = (qNext && qNext.uri) || "";
-            if (now - lastBackIntentAt < 1800 || qNextUri === lastSwappedLocalUri) {
+            const wasScheduledNext = Boolean(
+                currentQueueSnapshot[0] && currentQueueSnapshot[0].uri === meta.uri
+            );
+            if (now - lastBackIntentAt < 2500 || qNextUri === prevSeenUri || !wasScheduledNext) {
                 lastSwappedOrigUri = "";
                 lastSwappedLocalUri = "";
                 extLog("info", "Skipped back past censored stub");
@@ -51,7 +79,7 @@
             }
         }
 
-        if (meta.uri === lastHandledUri && now - lastHandledAt < 3000) {
+        if (meta.uri === lastHandledUri && prevSeenUri === meta.uri && now - lastHandledAt < 3000) {
             return;
         }
 
@@ -72,7 +100,10 @@
         }
 
         const isStillCurrent = () =>
-            enabled && opId === currentOpId && getCurrentPlayingUri() === meta.uri;
+            enabled &&
+            opId === currentOpId &&
+            getCurrentPlayingUri() === meta.uri &&
+            !(typeof window.__spotcensorWaveNavigatingBack === "function" && window.__spotcensorWaveNavigatingBack(meta.uri));
         if (!isStillCurrent()) return;
 
         void prefetchUpcoming();
@@ -132,6 +163,8 @@
                 );
                 const ok = await playReplacementTrackUri(explicitRelink.uri, isStillCurrent);
                 if (ok) {
+                    lastSwappedOrigUri = meta.uri;
+                    lastSwappedLocalUri = explicitRelink.uri;
                     notify(`SpotCensor: включена explicit-версия (${label})`);
                     return;
                 }
@@ -232,6 +265,11 @@
                 extLog("info", `Local track found in ${indexMs}ms (prepare ${prepMs}ms): ${localTrack.uri}`);
                 rememberOriginalTrackId(localTrack.uri, meta.uri, meta.title, meta.artists.join(", "));
                 rememberOriginalCoverUrl(localTrack.uri, meta.title, meta.artists.join(", "), origCoverUrl);
+                if (typeof window.__spotcensorWaveRegisterReplacement === "function") {
+                    try {
+                        window.__spotcensorWaveRegisterReplacement(meta.uri, localTrack.uri);
+                    } catch (_) {}
+                }
                 const swapped = await swapToLocalTrack(localTrack.uri, isStillCurrent);
                 extLog(swapped ? "info" : "warn", `Swap ${swapped ? "succeeded" : "did not verify"} for ${localTrack.uri}`);
                 if (swapped) {

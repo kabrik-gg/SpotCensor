@@ -53,6 +53,14 @@
     waveBusy = true;
     const gen = ++waveSessionGen;
     clearWaveTimers();
+    if (pendingBackTimeout) {
+      clearTimeout(pendingBackTimeout);
+      pendingBackTimeout = 0;
+    }
+    pendingBackTargetUri = "";
+    pendingBackPlayUri = "";
+    handlingWaveBack = false;
+    installWaveBackInterceptor();
     resetSessionBoosts();
     renderHeroState();
 

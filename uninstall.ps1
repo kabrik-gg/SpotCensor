@@ -23,6 +23,8 @@ if ($cmd) {
     $SpicetifyBin = $cmd.Source
 } elseif (Test-Path (Join-Path $env:LOCALAPPDATA "spicetify\spicetify.exe")) {
     $SpicetifyBin = Join-Path $env:LOCALAPPDATA "spicetify\spicetify.exe"
+} elseif (Test-Path (Join-Path $env:APPDATA "spicetify\spicetify.exe")) {
+    $SpicetifyBin = Join-Path $env:APPDATA "spicetify\spicetify.exe"
 }
 
 $ExtDir = Join-Path $env:APPDATA "spicetify\Extensions"
@@ -47,8 +49,12 @@ $InstalledExe = Join-Path $LocalAppDir "SpotCensor.exe"
 if (Test-Path $InstalledExe) {
     Remove-Item $InstalledExe -Force
 }
+$InstalledExtDir = Join-Path $LocalAppDir "extension"
+if (Test-Path -LiteralPath $InstalledExtDir) {
+    Remove-Item -LiteralPath $InstalledExtDir -Recurse -Force
+}
 if ($PurgeData -and (Test-Path $LocalAppDir)) {
-    foreach ($name in @('Automatic','Tracks','Staging','Lyrics','settings.json','stats.json','overrides.json','db_cache.json','downloaded.json','index-v1.json','ipc-key','wave.json','spotcensor.log','spotcensor.log.1')) {
+    foreach ($name in @('Automatic','Tracks','Staging','Lyrics','settings.json','stats.json','overrides.json','db_cache.json','downloaded.json','index-v1.json','ipc-key','wave.json','spotcensor.log','spotcensor.log.1','xpui.spa.pre-spicetify.bak','installer.log','components.txt')) {
         $path = Join-Path $LocalAppDir $name
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
     }

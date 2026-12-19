@@ -192,12 +192,28 @@
                     : [];
                 const normTArtists = tArtists.map((a) => normalizeText(a)).filter(Boolean);
 
+                const hasTokenSeq = (haystack, needle) => {
+                    const ht = haystack.split(" ").filter(Boolean);
+                    const nt = needle.split(" ").filter(Boolean);
+                    if (nt.length === 0 || nt.length > ht.length) return false;
+                    for (let i = 0; i <= ht.length - nt.length; i++) {
+                        let ok = true;
+                        for (let j = 0; j < nt.length; j++) {
+                            if (ht[i + j] !== nt[j]) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) return true;
+                    }
+                    return false;
+                };
                 if (normOrigArtists.length > 0) {
                     const artistMatched = normTArtists.some((ta) =>
                         normOrigArtists.some(
                             (oa) =>
                                 ta === oa ||
-                                (ta.length >= 3 && oa.length >= 3 && (ta.includes(oa) || oa.includes(ta)))
+                                (ta.length >= 3 && oa.length >= 3 && (hasTokenSeq(ta, oa) || hasTokenSeq(oa, ta)))
                         )
                     );
                     if (!artistMatched) continue;

@@ -2,7 +2,9 @@
     [switch]$SkipLyricsPlus,
     [switch]$IncludeSpicyLyrics,
     [switch]$Skip404Lyrics,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [string]$SpicyLyricsRef = "main",
+    [string]$Lyrics404Ref = "main"
 )
 
 $ErrorActionPreference = "Stop"
@@ -110,21 +112,32 @@ $patch = Start-Process -FilePath $InstalledExe -ArgumentList '--provision-extens
 if ($patch.ExitCode -ne 0) { throw 'SpotCensor could not provision Spotify extensions.' }
 
 if ($IncludeSpicyLyrics) {
-    Write-Host "[SpotCensor] Downloading Spicy Lyrics..."
+    Write-Host "[SpotCensor] Downloading Spicy Lyrics ($SpicyLyricsRef)..."
+    if ($SpicyLyricsRef -eq "main") {
+        Write-Warning "[SpotCensor] Using floating 'main' ref for Spicy Lyrics; pass -SpicyLyricsRef <commit> to pin."
+    }
     $spicyTarget = Join-Path $SpicetifyExtDir "spicy-lyrics.mjs"
     if (!(Test-Path -LiteralPath $spicyTarget)) {
-        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Spikerko/spicy-lyrics/main/builds/spicy-lyrics.mjs" -UseBasicParsing -OutFile $spicyTarget
+        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Spikerko/spicy-lyrics/$SpicyLyricsRef/builds/spicy-lyrics.mjs" -UseBasicParsing -OutFile $spicyTarget
     }
     Write-Host "[SpotCensor] Installed Spicy Lyrics to $spicyTarget"
 }
 
 if (-not $Skip404Lyrics -and !(Test-Path -LiteralPath (Join-Path $SpicetifyCustomAppsDir '404Lyrics'))) {
-    Write-Host "[SpotCensor] Downloading 404Lyrics..."
+    Write-Host "[SpotCensor] Downloading 404Lyrics ($Lyrics404Ref)..."
+    if ($Lyrics404Ref -eq "main") {
+        Write-Warning "[SpotCensor] Using floating 'main' ref for 404Lyrics; pass -Lyrics404Ref <commit> to pin."
+    }
     $zip404 = Join-Path ([System.IO.Path]::GetTempPath()) "404Lyrics-main.zip"
     $tmpExtract404 = Join-Path ([System.IO.Path]::GetTempPath()) "404Lyrics-extract"
     $dest404 = Join-Path $SpicetifyCustomAppsDir "404Lyrics"
     if (Test-Path $tmpExtract404) { Remove-Item $tmpExtract404 -Recurse -Force }
-    Invoke-WebRequest -Uri "https://github.com/Chrisss666/404Lyrics/archive/refs/heads/main.zip" -UseBasicParsing -OutFile $zip404
+    $archiveUrl = if ($Lyrics404Ref -eq "main") {
+        "https://github.com/Chrisss666/404Lyrics/archive/refs/heads/main.zip"
+    } else {
+        "https://github.com/Chrisss666/404Lyrics/archive/$Lyrics404Ref.zip"
+    }
+    Invoke-WebRequest -Uri $archiveUrl -UseBasicParsing -OutFile $zip404
     Expand-Archive -Path $zip404 -DestinationPath $tmpExtract404 -Force
     $inner404 = Join-Path $tmpExtract404 "404Lyrics-main"
     if (-not (Test-Path $inner404)) {

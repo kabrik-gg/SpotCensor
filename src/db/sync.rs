@@ -35,7 +35,6 @@ pub fn sync_database(
 
     if let Ok(mut st) = status.write() {
         st.syncing = false;
-        st.generation = st.generation.wrapping_add(1);
         if let Err(ref e) = res {
             st.last_error = Some(e.to_string());
         }
@@ -60,10 +59,11 @@ pub fn restore_index(paths: &AppPaths) -> (TrackIndex, SyncStatus) {
 
 fn should_keep_previous_index(
     index_ready: bool,
+    force: bool,
     sources_available: usize,
     sources_total: usize,
 ) -> bool {
-    index_ready && sources_available < sources_total
+    !force && index_ready && sources_available < sources_total
 }
 
 fn sync_database_inner(
@@ -249,7 +249,8 @@ fn sync_database_inner(
     // After a restart a failed source may have no per-source cache. Do not let a
     // partial merge replace the last usable index before every source is represented.
     let index_ready = status.read().is_ok_and(|value| value.ready);
-    if should_keep_previous_index(index_ready, new_parsed.len(), urls.len()) {
+    let partial_sources = new_parsed.len() < urls.len();
+    if should_keep_previous_index(index_ready, force, new_parsed.len(), urls.len()) {
         if let Ok(mut cache) = sync_cache.lock() {
             cache.etags = new_etags;
             cache.parsed_by_url = new_parsed;
@@ -308,6 +309,7 @@ fn sync_database_inner(
             st.db_count = db_count;
             st.resolved_count = initial_resolved;
             st.lyrics_count = lyrics_count;
+            st.generation = st.generation.wrapping_add(1);
             st.ready = initial_resolved > 0;
         }
     }
@@ -419,7 +421,13 @@ fn sync_database_inner(
         st.db_count = db_count;
         st.resolved_count = resolved_count;
         st.lyrics_count = lyrics_count;
+        st.generation = st.generation.wrapping_add(1);
         st.ready = resolved_count > 0;
+        if partial_sources {
+            st.last_error = Some(
+                "Часть источников недоступна; база обновлена частично".to_string(),
+            );
+        }
     }
 
     logger.info(crate::private_event!(
@@ -434,8 +442,9 @@ mod tests {
 
     #[test]
     fn keeps_an_existing_index_when_any_source_is_missing() {
-        assert!(should_keep_previous_index(true, 4, 5));
-        assert!(!should_keep_previous_index(true, 5, 5));
-        assert!(!should_keep_previous_index(false, 4, 5));
+        assert!(should_keep_previous_index(true, false, 4, 5));
+        assert!(!should_keep_previous_index(true, true, 4, 5));
+        assert!(!should_keep_previous_index(true, false, 5, 5));
+        assert!(!should_keep_previous_index(false, false, 4, 5));
     }
 }

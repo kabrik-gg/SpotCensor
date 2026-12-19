@@ -125,6 +125,8 @@
             let rescanTimer = null;
             let poller = null;
 
+            let onUpdate = null;
+
             const finish = (found) => {
                 if (done) return;
                 done = true;
@@ -134,21 +136,26 @@
                 if (typeof unsub === "function") {
                     try { unsub(); } catch (_) {}
                 }
+                if (onUpdate && events && typeof events.removeListener === "function") {
+                    try { events.removeListener("update", onUpdate); } catch (_) {}
+                }
                 resolve(found);
             };
 
             const check = async () => {
+                if (done) return;
                 try {
                     const found = await findLocalTrack(localTitle, localArtist, album, durationMs);
-                    if (found) finish(found);
+                    if (!done && found) finish(found);
                 } catch (_) {}
             };
 
             if (events && typeof events.addListener === "function") {
                 try {
-                    unsub = events.addListener("update", () => {
-                        void check();
-                    });
+                    onUpdate = () => {
+                        if (!done) void check();
+                    };
+                    unsub = events.addListener("update", onUpdate);
                 } catch (_) {}
             }
 

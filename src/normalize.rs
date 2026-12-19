@@ -116,6 +116,12 @@ fn is_noise_segment(seg_lower: &str) -> bool {
             seg_lower,
             "explicit"
                 | "clean"
+                | "clean version"
+                | "censored"
+                | "censored version"
+                | "edited"
+                | "16+"
+                | "18+"
                 | "приличная версия"
                 | "цензурная версия"
                 | "bonus"
@@ -602,5 +608,30 @@ mod tests {
         assert!(index
             .match_spotify("Same Title", &["Same Artist".to_string()], None, Some(185_000))
             .is_some());
+    }
+
+    #[test]
+    fn is_noise_segment_strips_extended_censor_and_age_tags() {
+        let index = TrackIndex::build(vec![sample_entry(
+            "700",
+            "Song",
+            &["Artist"],
+            None,
+            None,
+        )]);
+        for variant in [
+            "Song (Clean Version)",
+            "Song (16+)",
+            "Song (18+)",
+            "Song (Censored)",
+            "Song (Edited)",
+        ] {
+            let found = index.match_spotify(variant, &["Artist".to_string()], None, None);
+            assert_eq!(
+                found.map(|t| t.ym_id.as_str()),
+                Some("700"),
+                "failed for {variant}"
+            );
+        }
     }
 }

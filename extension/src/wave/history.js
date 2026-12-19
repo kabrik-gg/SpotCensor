@@ -1,4 +1,4 @@
-  async function goToPreviousWaveTrack() {
+  async function goToPreviousWaveTrack(opts = {}) {
     if (handlingWaveBack) return;
     handlingWaveBack = true;
     let awaitingSongChange = false;
@@ -8,13 +8,14 @@
     const savedReturnedViaBack = returnedViaBack;
 
     try {
+      const forcePrevious = Boolean(opts && opts.forcePrevious);
       const rawProgress = Number(Spicetify?.Player?.getProgress?.() || 0);
       const recentlyRestarted = Date.now() - lastSeekZeroAt < 2500;
       logWave(
         `Wave back trigger: idx=${waveHistoryIndex}/${waveHistory.length} progress=${Math.round(rawProgress)}ms`
       );
 
-      if ((!recentlyRestarted && rawProgress > 3000) || waveHistoryIndex <= 0) {
+      if ((!forcePrevious && !recentlyRestarted && rawProgress > 3000) || waveHistoryIndex <= 0) {
         lastSeekZeroAt = Date.now();
         if (typeof Spicetify?.Player?.seek === "function") {
           Spicetify.Player.seek(0);
@@ -34,7 +35,10 @@
       const fromIdx = waveHistoryIndex;
       const toIdx = waveHistoryIndex - 1;
       const currentUri =
-        getCurrentPlayerTrack()?.canonicalUri || waveHistory[waveHistoryIndex] || "";
+        (opts && opts.fromUri) ||
+        getCurrentPlayerTrack()?.canonicalUri ||
+        waveHistory[waveHistoryIndex] ||
+        "";
 
       logWave(`Wave back: ${fromIdx} -> ${toIdx} (${prevUri})`);
       waveHistoryIndex = toIdx;
@@ -44,17 +48,25 @@
       sessionUris.add(prevUri);
 
       pendingBackTargetUri = prevUri;
+      pendingBackPlayUri = "";
       awaitingSongChange = true;
       if (pendingBackTimeout) clearTimeout(pendingBackTimeout);
       pendingBackTimeout = setTimeout(() => {
         pendingBackTimeout = 0;
         pendingBackTargetUri = "";
+        pendingBackPlayUri = "";
         handlingWaveBack = false;
-      }, 1500);
+      }, 1800);
 
-      const items = [{ uri: prevUri }];
+      const playPrevUri = await resolvePlayableWaveUri(prevUri);
+      pendingBackPlayUri = playPrevUri;
+      sessionUris.add(playPrevUri);
+
+      const items = [{ uri: playPrevUri }];
       if (currentUri && currentUri.startsWith("spotify:track:") && currentUri !== prevUri) {
-        items.push({ uri: currentUri });
+        const requeueUri = await resolvePlayableWaveUri(currentUri);
+        sessionUris.add(requeueUri);
+        items.push({ uri: requeueUri });
         if (queuedWaveUris[0] !== currentUri) {
           queuedWaveUris = [currentUri, ...queuedWaveUris.filter((u) => u !== currentUri)];
         }
@@ -79,8 +91,21 @@
         } catch (_) {}
       }
 
+      if (!beforeTarget && typeof Spicetify?.addToQueue === "function") {
+        try {
+          await Spicetify.addToQueue(items);
+          if (PlayerAPI && typeof PlayerAPI.skipToNext === "function") {
+            await PlayerAPI.skipToNext();
+          } else {
+            Spicetify.Player.next();
+          }
+          return;
+        } catch (_) {}
+      }
+
       const gen = waveSessionGen;
       waveContextUri = prevUri;
+      pendingBackPlayUri = prevUri;
       await Spicetify.Player.playUri(prevUri);
       const requeue = items.slice(1).filter(t => !queueSnapshot().some(q => q.uri === t.uri));
       if (requeue.length > 0) {
@@ -97,6 +122,7 @@
       navigatingWaveHistory = false;
       awaitingSongChange = false;
       pendingBackTargetUri = "";
+      pendingBackPlayUri = "";
       if (pendingBackTimeout) {
         clearTimeout(pendingBackTimeout);
         pendingBackTimeout = 0;
@@ -110,7 +136,7 @@
 
   function triggerWaveBack() {
     const now = Date.now();
-    if (now - lastWaveBackTriggerAt < 350) {
+    if (now - lastWaveBackTriggerAt < 120) {
       return;
     }
     lastWaveBackTriggerAt = now;
@@ -120,21 +146,46 @@
   function installWaveBackInterceptor() {
     let hooked = false;
     const PlayerAPI = Spicetify?.Platform?.PlayerAPI;
+    const wrapSkipPrev = (target) => {
+      if (
+        target &&
+        typeof target.skipToPrevious === "function" &&
+        !target.skipToPrevious.__scwWaveBackWrapped
+      ) {
+        const origSkipToPrevious = target.skipToPrevious;
+        const wrappedSkipToPrevious = function () {
+          if (waveSessionActive && waveHistory.length > 0) {
+            triggerWaveBack();
+            return Promise.resolve();
+          }
+          return origSkipToPrevious.apply(this, arguments);
+        };
+        wrappedSkipToPrevious.__scwWaveBackWrapped = true;
+        target.skipToPrevious = wrappedSkipToPrevious;
+        hooked = true;
+      } else if (target?.skipToPrevious?.__scwWaveBackWrapped) {
+        hooked = true;
+      }
+    };
+    wrapSkipPrev(PlayerAPI);
+    if (Spicetify?.Player?.origin && Spicetify.Player.origin !== PlayerAPI) {
+      wrapSkipPrev(Spicetify.Player.origin);
+    }
     if (
-      PlayerAPI &&
-      typeof PlayerAPI.skipToPrevious === "function" &&
-      !PlayerAPI.skipToPrevious.__scwWaveBackWrapped
+      Spicetify?.Player &&
+      typeof Spicetify.Player.back === "function" &&
+      !Spicetify.Player.back.__scwWaveBackWrapped
     ) {
-      const origSkipToPrevious = PlayerAPI.skipToPrevious;
-      const wrappedSkipToPrevious = function () {
+      const origBack = Spicetify.Player.back;
+      const wrappedBack = function () {
         if (waveSessionActive && waveHistory.length > 0) {
           triggerWaveBack();
-          return Promise.resolve();
+          return;
         }
-        return origSkipToPrevious.apply(this, arguments);
+        return origBack.apply(this, arguments);
       };
-      wrappedSkipToPrevious.__scwWaveBackWrapped = true;
-      PlayerAPI.skipToPrevious = wrappedSkipToPrevious;
+      wrappedBack.__scwWaveBackWrapped = true;
+      Spicetify.Player.back = wrappedBack;
       hooked = true;
     }
 
@@ -174,7 +225,7 @@
       document.addEventListener(
         "click",
         (event) => {
-          const btn = event.target?.closest?.('button[data-testid="control-button-skip-back"]');
+          const btn = event.target?.closest?.('[data-testid="control-button-skip-back"]');
           if (!btn || !waveSessionActive || waveHistory.length === 0) return;
           event.preventDefault();
           event.stopImmediatePropagation();

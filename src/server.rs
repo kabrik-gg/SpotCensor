@@ -217,7 +217,15 @@ pub fn spawn_server(state: Arc<AppState>, port: u16) -> Result<(), String> {
     const HTTP_QUEUE_CAP: usize = 64;
 
     let addr = format!("127.0.0.1:{port}");
-    let server = Server::http(&addr).map_err(|e| format!("failed to bind {addr}: {e}"))?;
+    let listener = std::net::TcpListener::bind(&addr).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            format!("ADDR_IN_USE:{addr}")
+        } else {
+            format!("failed to bind {addr}: {e}")
+        }
+    })?;
+    let server = Server::from_listener(listener, None)
+        .map_err(|e| format!("failed to create HTTP server on {addr}: {e}"))?;
     state
         .logger
         .info(crate::private_event!("HTTP API listening on http://{addr}"));
@@ -360,6 +368,12 @@ fn send_empty(request: Request, code: u16, allowed_origin: Option<&str>) {
 const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
 
 fn read_json_body<T: for<'de> Deserialize<'de>>(request: &mut Request) -> Result<T, (u16, String)> {
+    if request
+        .body_length()
+        .is_some_and(|len| len > MAX_JSON_BODY_BYTES)
+    {
+        return Err((413, "request body exceeds 1 MiB limit".to_string()));
+    }
     let mut raw = Vec::new();
     request
         .as_reader()
@@ -543,6 +557,10 @@ fn handle_request(
                     return;
                 }
             };
+            if !state.is_enabled() || (!q.uri.is_empty() && state.is_ignored(&q.uri)) {
+                send_lyrics_not_found(request, allowed_origin);
+                return;
+            }
             q.title = crate::normalize::strip_spotcensor_suffix(&q.title).to_string();
 
             let matched = find_match(state, &q);
@@ -1433,6 +1451,15 @@ fn handle_request(
                     request,
                     400,
                     &serde_json::json!({ "error": "empty message" }),
+                    allowed_origin,
+                );
+                return;
+            }
+            if state.is_quiet_mode() {
+                send_json(
+                    request,
+                    200,
+                    &serde_json::json!({ "ok": true, "shown": false }),
                     allowed_origin,
                 );
                 return;

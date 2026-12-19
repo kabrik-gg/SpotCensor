@@ -8,7 +8,14 @@
         if (item && item.uri === uri) {
             const md = item.metadata || {};
             title = stripSuffix(item.name || md.title || "");
-            artist = (item.artists && item.artists[0] && item.artists[0].name) || md.artist_name || "";
+            const joined = Array.isArray(item.artists)
+                ? item.artists.map((a) => a && a.name).filter(Boolean).join(", ")
+                : "";
+            const firstArtist = (item.artists && item.artists[0] && item.artists[0].name) || "";
+            artist = joined || md.artist_name || "";
+            const origId = getOriginalTrackId(uri, title, artist)
+                || (firstArtist && firstArtist !== artist ? getOriginalTrackId(uri, title, firstArtist) : "");
+            return origId ? `spotify:track:${origId}` : "";
         }
         const origId = getOriginalTrackId(uri, title, artist);
         return origId ? `spotify:track:${origId}` : "";

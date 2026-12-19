@@ -495,8 +495,9 @@ fn extract_moof_samples(
             }
 
             let count_usize = sample_count as usize;
-            if is_target_track
-                && sample_sizes.len().saturating_add(count_usize) > MAX_REMUX_SAMPLES
+            if count_usize > MAX_REMUX_SAMPLES
+                || (is_target_track
+                    && sample_sizes.len().saturating_add(count_usize) > MAX_REMUX_SAMPLES)
             {
                 return Err(SpotCensorError::InvalidAudio(
                     "fMP4 exceeds maximum sample count".to_string(),
@@ -1124,6 +1125,20 @@ mod tests {
         let mut fmp4 = build_synthetic_fmp4(b"\x21\x01", b"\x21\x02");
         let trun_pos = fmp4.windows(4).position(|w| w == b"trun").expect("trun");
         // Overwrite trun sample_count with u32::MAX
+        fmp4[trun_pos + 8..trun_pos + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+        let err = normalize_m4a_bytes(fmp4).unwrap_err();
+        assert!(err.to_string().contains("sample count"));
+    }
+
+    #[test]
+    fn remux_rejects_huge_trun_sample_count_on_non_target_track() {
+        let mut fmp4 = build_synthetic_fmp4(b"\x21\x01", b"\x21\x02");
+        let tfhd_pos = fmp4.windows(4).position(|w| w == b"tfhd").expect("tfhd");
+        // Set tfhd track_id to 2 (non-target track).
+        fmp4[tfhd_pos + 8..tfhd_pos + 12].copy_from_slice(&2u32.to_be_bytes());
+        let trun_pos = fmp4.windows(4).position(|w| w == b"trun").expect("trun");
+        // Clear trun flags to 0 and set sample_count to u32::MAX.
+        fmp4[trun_pos + 4..trun_pos + 8].copy_from_slice(&0u32.to_be_bytes());
         fmp4[trun_pos + 8..trun_pos + 12].copy_from_slice(&u32::MAX.to_be_bytes());
         let err = normalize_m4a_bytes(fmp4).unwrap_err();
         assert!(err.to_string().contains("sample count"));

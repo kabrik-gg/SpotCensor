@@ -308,7 +308,9 @@ impl Downloader {
             return None;
         }
         let file_path = self.paths.tracks_dir.join(&item.file_name);
-        let meta = fs::metadata(&file_path).ok()?;
+        let meta = crate::config::open_regular_file_under(&self.paths.tracks_dir, &file_path)
+            .and_then(|f| f.metadata())
+            .ok()?;
         if meta.len() == 0 {
             return None;
         }
@@ -476,9 +478,16 @@ impl Downloader {
     pub fn clear_cache(&self, logger: &Logger) -> Result<usize, SpotCensorError> {
         let _exclusive = self.publication.write().unwrap_or_else(|e| e.into_inner());
         let _prune_guard = self.prune_lock.lock();
+        crate::config::ensure_real_directory(&self.paths.tracks_dir)?;
         let mut removed = 0usize;
         for entry in fs::read_dir(&self.paths.tracks_dir)?.flatten() {
             let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || crate::config::is_reparse_point(&meta) {
+                continue;
+            }
             let is_cached_or_tmp = is_audio_file(&path)
                 || path
                     .extension()
@@ -820,15 +829,36 @@ impl Downloader {
             ));
 
             let name = format!("sc_{}.{}", sanitize_id(&entry.ym_id), fmt.extension());
-            let tmp = self.paths.staging_dir.join(format!("{name}.tmp"));
-            fs::write(&tmp, &bytes)?;
+            crate::config::ensure_real_directory(&self.paths.staging_dir)?;
+            let tmp = crate::config::unique_tmp_path(&self.paths.staging_dir, &name);
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            use std::io::Write as _;
+            if let Err(err) = out.write_all(&bytes) {
+                drop(out);
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
             (name, fmt, tmp)
         } else {
             let name =
                 existing_name.unwrap_or_else(|| format!("sc_{}.mp3", sanitize_id(&entry.ym_id)));
             let src = self.paths.tracks_dir.join(&name);
-            let tmp = self.paths.staging_dir.join(format!("{name}.tmp"));
-            fs::copy(&src, &tmp)?;
+            crate::config::ensure_real_directory(&self.paths.staging_dir)?;
+            let tmp = crate::config::unique_tmp_path(&self.paths.staging_dir, &name);
+            let mut src_file = crate::config::open_regular_file_under(&self.paths.tracks_dir, &src)?;
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            if let Err(err) = std::io::copy(&mut src_file, &mut out) {
+                drop(out);
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+            drop(out);
             let mut header = [0u8; 16];
             let read_len = fs::File::open(&tmp)
                 .and_then(|mut f| f.read(&mut header))
@@ -844,7 +874,10 @@ impl Downloader {
                 if let Ok(existing_bytes) = fs::read(&tmp) {
                     if crate::mp4_remux::is_fragmented_mp4(&existing_bytes) {
                         let normalized = crate::mp4_remux::normalize_m4a_bytes(existing_bytes)?;
-                        fs::write(&tmp, &normalized)?;
+                        if let Err(err) = fs::write(&tmp, &normalized) {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(err.into());
+                        }
                     }
                 }
             }
@@ -863,8 +896,12 @@ impl Downloader {
             return Err(err);
         }
 
+        crate::config::ensure_real_directory(&self.paths.tracks_dir)?;
         let final_path = self.paths.tracks_dir.join(&file_name);
-        crate::config::replace_file_atomic(&tmp_path, &final_path)?;
+        if let Err(err) = crate::config::replace_file_atomic(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
 
         let stale_ext = match fmt {
             AudioFormat::Mp3 => AudioFormat::M4a.extension(),
@@ -1330,7 +1367,81 @@ fn canonical_blob_key(url: &str) -> Option<String> {
 }
 
 fn mp4_has_aac_codec(bytes: &[u8]) -> bool {
-    bytes.windows(4).any(|w| w == b"mp4a")
+    fn read_u32_be(buf: &[u8], off: usize) -> Option<u32> {
+        let s = buf.get(off..off.checked_add(4)?)?;
+        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    }
+    fn read_u64_be(buf: &[u8], off: usize) -> Option<u64> {
+        let s = buf.get(off..off.checked_add(8)?)?;
+        Some(u64::from_be_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+    fn scan_boxes(buf: &[u8], mut pos: usize, end: usize, depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        while pos.saturating_add(8) <= end {
+            let Some(sz32) = read_u32_be(buf, pos) else {
+                break;
+            };
+            let box_type = &buf[pos + 4..pos + 8];
+            let (header_len, box_size) = if sz32 == 1 {
+                let Some(sz64) = read_u64_be(buf, pos + 8) else {
+                    break;
+                };
+                if sz64 < 16 {
+                    break;
+                }
+                let Ok(sz) = usize::try_from(sz64) else {
+                    break;
+                };
+                (16usize, sz)
+            } else if sz32 == 0 {
+                (8usize, end.saturating_sub(pos))
+            } else if sz32 >= 8 {
+                (8usize, sz32 as usize)
+            } else {
+                break;
+            };
+            let Some(box_end) = pos.checked_add(box_size) else {
+                break;
+            };
+            if box_end > end {
+                break;
+            }
+            let body_start = pos + header_len;
+            if box_type == b"stsd" {
+                // FullBox: 4 bytes version/flags + 4 bytes entry_count
+                let mut epos = body_start.saturating_add(8);
+                while epos.saturating_add(8) <= box_end {
+                    let Some(esz) = read_u32_be(buf, epos) else {
+                        break;
+                    };
+                    if esz < 8 {
+                        break;
+                    }
+                    let Some(eend) = epos.checked_add(esz as usize) else {
+                        break;
+                    };
+                    if eend > box_end {
+                        break;
+                    }
+                    if &buf[epos + 4..epos + 8] == b"mp4a" {
+                        return true;
+                    }
+                    epos = eend;
+                }
+            } else if matches!(box_type, b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl")
+                && scan_boxes(buf, body_start, box_end, depth + 1)
+            {
+                return true;
+            }
+            pos = box_end;
+        }
+        false
+    }
+    scan_boxes(bytes, 0, bytes.len(), 0)
 }
 
 pub(crate) fn validate_decoded_payload(
@@ -1617,15 +1728,41 @@ mod tests {
 
     #[test]
     fn mp4_aac_codec_check_distinguishes_aac_from_opus_and_flac() {
-        let aac_m4a = b"\x00\x00\x00\x1CftypM4A \x00\x00\x00\x20moov...mp4a\x00\x00";
-        let opus_mp4 = b"\x00\x00\x00\x1Cftypiso5\x00\x00\x00\x20moov...Opus\x00\x00";
-        let flac_mp4 = b"\x00\x00\x00\x1Cftypiso5\x00\x00\x00\x20moov...fLaC\x00\x00";
+        fn wrap(ty: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let len = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(len as usize);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(ty);
+            out.extend_from_slice(payload);
+            out
+        }
+        let make_m4a = |codec: &[u8; 4]| {
+            let entry = wrap(codec, &[0u8; 8]);
+            let mut stsd_payload = vec![0u8; 8];
+            stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+            stsd_payload.extend_from_slice(&entry);
+            let stsd = wrap(b"stsd", &stsd_payload);
+            let stbl = wrap(b"stbl", &stsd);
+            let minf = wrap(b"minf", &stbl);
+            let mdia = wrap(b"mdia", &minf);
+            let trak = wrap(b"trak", &mdia);
+            let moov = wrap(b"moov", &trak);
+            let mut out = wrap(b"ftyp", b"M4A \x00\x00\x00\x00");
+            out.extend_from_slice(&moov);
+            out
+        };
+        let aac_m4a = make_m4a(b"mp4a");
+        let opus_mp4 = make_m4a(b"Opus");
+        let flac_mp4 = make_m4a(b"fLaC");
+        let mut fake_mdat = make_m4a(b"Opus");
+        fake_mdat.extend_from_slice(&wrap(b"mdat", b"mp4a"));
 
-        assert!(mp4_has_aac_codec(aac_m4a));
-        assert!(!mp4_has_aac_codec(opus_mp4));
-        assert!(!mp4_has_aac_codec(flac_mp4));
-        assert!(validate_decoded_payload(AudioFormat::M4a, aac_m4a).is_ok());
-        assert!(validate_decoded_payload(AudioFormat::M4a, opus_mp4).is_err());
+        assert!(mp4_has_aac_codec(&aac_m4a));
+        assert!(!mp4_has_aac_codec(&opus_mp4));
+        assert!(!mp4_has_aac_codec(&flac_mp4));
+        assert!(!mp4_has_aac_codec(&fake_mdat));
+        assert!(validate_decoded_payload(AudioFormat::M4a, &aac_m4a).is_ok());
+        assert!(validate_decoded_payload(AudioFormat::M4a, &opus_mp4).is_err());
     }
 
     #[test]

@@ -105,6 +105,7 @@ impl PrefetchPool {
                 }
 
                 if !state.is_enabled()
+                    || !state.network_setting_enabled(crate::state::NetworkSetting::Prefetch)
                     || state.is_ignored(&job.uri)
                     || state.get_custom_file(&job.uri).is_some()
                 {

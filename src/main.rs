@@ -109,7 +109,29 @@ fn main() -> anyhow::Result<()> {
     });
 
     if let Err(err) = server::spawn_server(Arc::clone(&state), port) {
-        state.logger.error("Local HTTP server failed to start.");
+        if let Some(addr) = err.strip_prefix("ADDR_IN_USE:") {
+            state.logger.error(crate::private_event!(
+                "Local HTTP server failed to start: port {addr} is already in use."
+            ));
+            let title: Vec<u16> = "SpotCensor\0".encode_utf16().collect();
+            let text: Vec<u16> = format!(
+                "Не удалось запустить локальный сервер: порт {addr} уже занят другим приложением.\0"
+            )
+            .encode_utf16()
+            .collect();
+            // SAFETY: both strings are valid nul-terminated UTF-16 buffers.
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                        | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+                );
+            }
+        } else {
+            state.logger.error("Local HTTP server failed to start.");
+        }
         anyhow::bail!(err);
     }
 

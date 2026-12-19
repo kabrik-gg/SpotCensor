@@ -525,10 +525,14 @@ fn strip_censor_tags(title: &str) -> String {
     let mut cur = title.trim().to_string();
     loop {
         let trimmed = cur.trim_end();
-        let lower = trimmed.to_lowercase();
         let matched_len = SUFFIXES
             .iter()
-            .find(|&&tag| lower.ends_with(tag))
+            .find(|&&tag| {
+                trimmed.len() >= tag.len()
+                    && trimmed.as_bytes()[trimmed.len() - tag.len()..]
+                        .eq_ignore_ascii_case(tag.as_bytes())
+                    && trimmed.is_char_boundary(trimmed.len() - tag.len())
+            })
             .map(|tag| tag.len());
         match matched_len {
             Some(len) => {
@@ -1158,5 +1162,11 @@ https://cdn.example.org/seg001.m4s
         ] {
             assert!(parse_hls_m3u8(&format!("{tag}\na"), "https://example.org/a.m3u8").is_err());
         }
+    }
+
+    #[test]
+    fn strip_censor_tags_handles_unicode_case_length_changes() {
+        assert_eq!(strip_censor_tags("ſong (Clean)"), "ſong");
+        assert_eq!(strip_censor_tags("İSTANBUL (Radio Edit)"), "İSTANBUL");
     }
 }

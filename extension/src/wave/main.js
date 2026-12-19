@@ -3,6 +3,7 @@
       typeof Spicetify === "undefined" ||
       !Spicetify.Player ||
       !Spicetify.Platform?.History ||
+      !Spicetify.Platform?.PlayerAPI ||
       !Spicetify.Platform?.LibraryAPI ||
       !Spicetify.Platform?.PlaylistAPI ||
       !Spicetify.CosmosAsync

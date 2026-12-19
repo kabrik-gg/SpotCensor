@@ -16,6 +16,8 @@
     let lastPlayerState = null;
     let lastRawError = null;
     let lastClickedRowTrack = null;
+    window.__spotcensorWasTrackRowClicked = (uri) =>
+        Boolean(uri && lastClickedRowTrack && lastClickedRowTrack.uri === uri && Date.now() - lastClickedRowTrack.at < 2500);
     let lastPlayIntent = null;
     let lastSkipDirection = null;
     let lastAutoSkippedTrack = null;

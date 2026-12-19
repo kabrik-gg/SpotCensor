@@ -76,15 +76,15 @@
             "SpotCensor: найти оригинал (SoundCloud)",
             async (uris) => {
                 const op = currentOpId;
-                const targetUri = uris[0];
+                const targetUri = resolveOriginalUri(uris[0]);
                 if (!targetUri) return;
                 let candidate = null;
                 const currentItem = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
-                if (currentItem && currentItem.uri === targetUri) {
+                if (currentItem && (currentItem.uri === uris[0] || currentItem.uri === targetUri)) {
                     const meta = extractTrackMeta(currentItem);
                     if (meta) {
                         candidate = {
-                            uri: meta.uri,
+                            uri: targetUri,
                             title: meta.title,
                             artist: meta.artists.join(", "),
                             album: meta.album || "",
@@ -123,12 +123,14 @@
                         : "SpotCensor: не удалось включить оригинал с SoundCloud", true);
                 }
             },
-            isTrackUri
+            hasOriginalUri
         ).register();
 
         new Spicetify.ContextMenu.Item(
             "SpotCensor: выбрать файл из Custom",
-            async ([uri]) => {
+            async (uris) => {
+                const uri = resolveOriginalUri(uris[0]);
+                if (!uri) return;
                 const name = window.prompt("Имя файла MP3 или M4A в Custom. Пустая строка сбрасывает привязку.");
                 if (name === null) return;
                 try {
@@ -138,13 +140,14 @@
                     Spicetify.showNotification("Не удалось сохранить привязку. Проверьте имя файла.", true);
                 }
             },
-            isTrackUri
+            hasOriginalUri
         ).register();
 
         new Spicetify.ContextMenu.Item(
             "SpotCensor: имя файла для Custom",
             async (uris) => {
-                const id = uris[0].split(":")[2] || "";
+                const targetUri = resolveOriginalUri(uris[0]);
+                const id = targetUri.split(":")[2] || "";
                 if (!id) return;
                 const fileName = `${id}.mp3`;
                 try {
@@ -156,7 +159,7 @@
                     Spicetify.showNotification(`Имя файла: ${fileName}`);
                 }
             },
-            isTrackUri
+            hasOriginalUri
         ).register();
 
         new Spicetify.ContextMenu.Item(

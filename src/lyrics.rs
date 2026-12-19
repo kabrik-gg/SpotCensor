@@ -1,5 +1,4 @@
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -91,6 +90,12 @@ fn pick_best_lrclib_record<'a>(
             continue;
         }
 
+        let req_tags = crate::normalize::extract_version_tags(title);
+        let rec_tags = crate::normalize::extract_version_tags(&rec.track_name);
+        if req_tags != rec_tags {
+            continue;
+        }
+
         let norm_rec_title = normalize_text(&rec.track_name);
         let title_score = if norm_rec_title == norm_title {
             300
@@ -164,7 +169,10 @@ impl LyricsProvider {
     }
 
     fn cached(&self, path: &Path) -> Option<String> {
-        let modified = fs::metadata(path).ok()?.modified().ok()?;
+        use std::io::Read;
+        const MAX_LRC_BYTES: u64 = 512 * 1024;
+        let file = crate::config::open_regular_file_under(&self.paths.lyrics_dir, path).ok()?;
+        let modified = file.metadata().ok()?.modified().ok()?;
         if self
             .refresh_after
             .lock()
@@ -173,7 +181,9 @@ impl LyricsProvider {
         {
             return None;
         }
-        fs::read_to_string(path).ok()
+        let mut out = String::new();
+        file.take(MAX_LRC_BYTES).read_to_string(&mut out).ok()?;
+        Some(out)
     }
 
     /// Loads cached `.lrc` from `%LOCALAPPDATA%\SpotCensor\Lyrics\sc_<ym_id>_<url_hash>.lrc`,
@@ -261,7 +271,7 @@ impl LyricsProvider {
             let _ = write!(get_url, "&album_name={}", url_encode(alb));
         }
         if let Some(dur_ms) = duration_ms.filter(|&d| d > 0) {
-            let _ = write!(get_url, "&duration={}", (dur_ms + 500) / 1000);
+            let _ = write!(get_url, "&duration={}", dur_ms.saturating_add(500) / 1000);
         }
 
         let mut chosen_text: Option<String> = None;
@@ -561,6 +571,7 @@ pub fn parse_lrc(lrc: &str) -> (Vec<LyricLine>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn parses_cyrillic_lrc_and_builds_color_lyrics() {
@@ -708,5 +719,43 @@ mod tests {
         p.refresh();
         assert!(p.cached(&path).is_none());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pick_best_lrclib_rejects_mismatched_version_tags() {
+        let records = vec![
+            LrclibRecord {
+                track_name: "Track (Live)".to_string(),
+                artist_name: "Artist".to_string(),
+                duration: Some(180.0),
+                instrumental: false,
+                synced_lyrics: Some("[00:05.00] live".to_string()),
+                plain_lyrics: None,
+            },
+            LrclibRecord {
+                track_name: "Track (Remix)".to_string(),
+                artist_name: "Artist".to_string(),
+                duration: Some(181.0),
+                instrumental: false,
+                synced_lyrics: Some("[00:05.00] remix".to_string()),
+                plain_lyrics: None,
+            },
+        ];
+        assert!(pick_best_lrclib_record(
+            &records,
+            "Track",
+            &["Artist".to_string()],
+            Some(180_000),
+        )
+        .is_none());
+
+        let live = pick_best_lrclib_record(
+            &records,
+            "Track (Live)",
+            &["Artist".to_string()],
+            Some(180_000),
+        )
+        .expect("live version matches");
+        assert_eq!(live.track_name, "Track (Live)");
     }
 }

@@ -207,7 +207,7 @@ impl AppState {
             if let Some(name) = o.custom_files.get(uri) {
                 if is_safe_file_name(name) {
                     let candidate = self.paths.custom_dir.join(name);
-                    if crate::config::open_regular_file(&candidate)
+                    if crate::config::open_regular_file_under(&self.paths.custom_dir, &candidate)
                         .and_then(|f| f.metadata())
                         .is_ok_and(|m| m.len() > 0)
                     {
@@ -219,8 +219,12 @@ impl AppState {
         if let Some(id) = uri.strip_prefix("spotify:track:") {
             if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()) {
                 for ext in ["mp3", "m4a"] {
-                    let candidate = self.paths.custom_dir.join(format!("{id}.{ext}"));
-                    if crate::config::open_regular_file(&candidate)
+                    let file_name = format!("{id}.{ext}");
+                    if !is_safe_file_name(&file_name) {
+                        continue;
+                    }
+                    let candidate = self.paths.custom_dir.join(&file_name);
+                    if crate::config::open_regular_file_under(&self.paths.custom_dir, &candidate)
                         .and_then(|f| f.metadata())
                         .is_ok_and(|m| m.len() > 0)
                     {
@@ -229,8 +233,15 @@ impl AppState {
                 }
                 let auto = self.paths.custom_dir.with_file_name("Automatic");
                 for ext in ["mp3", "m4a"] {
-                    let path = auto.join(format!("{id}.{ext}"));
-                    if crate::config::open_regular_file(&path).is_ok() {
+                    let file_name = format!("{id}.{ext}");
+                    if !is_safe_file_name(&file_name) {
+                        continue;
+                    }
+                    let path = auto.join(&file_name);
+                    if crate::config::open_regular_file_under(&auto, &path)
+                        .and_then(|f| f.metadata())
+                        .is_ok_and(|m| m.len() > 0)
+                    {
                         return Some(path);
                     }
                 }
@@ -272,7 +283,11 @@ impl AppState {
             ));
         }
         let auto = self.paths.custom_dir.with_file_name("Automatic");
-        crate::config::ensure_real_directory(&auto)?;
+        if let Some(base_dir) = self.paths.custom_dir.parent() {
+            crate::config::ensure_real_directory_under(base_dir, &auto)?;
+        } else {
+            crate::config::ensure_real_directory(&auto)?;
+        }
         let _writing = self
             .automatic_write
             .lock()
@@ -542,6 +557,25 @@ mod tests {
         assert!(!restored
             .toggle_network_setting(NetworkSetting::Prefetch)
             .unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn get_custom_file_rejects_dos_device_ids_and_empty_automatic_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "spotcensor-custom-guard-{}",
+            crate::ipc::random_key().unwrap()
+        ));
+        let paths = AppPaths::from_base_dir(dir.clone()).unwrap();
+        let auto = paths.custom_dir.with_file_name("Automatic");
+        crate::config::ensure_real_directory_under(&dir, &auto).unwrap();
+        fs::write(auto.join("empty123.mp3"), b"").unwrap();
+        fs::write(auto.join("valid123.mp3"), b"ID3test").unwrap();
+
+        let state = AppState::load(paths).unwrap();
+        assert!(state.get_custom_file("spotify:track:CON").is_none());
+        assert!(state.get_custom_file("spotify:track:empty123").is_none());
+        assert!(state.get_custom_file("spotify:track:valid123").is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -3,6 +3,9 @@
     if (rawUri.startsWith("spotify:track:")) {
       return rawUri;
     }
+    if (replacementOrigByUri.has(rawUri)) {
+      return replacementOrigByUri.get(rawUri);
+    }
     if (
       rawUri.startsWith("spotify:local:") &&
       typeof window.__spotcensorGetOriginalTrackId === "function"
