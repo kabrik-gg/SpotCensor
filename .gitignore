@@ -4,6 +4,7 @@ SpotCensor_Setup_*.exe
 installer/*
 !installer/*.ps1
 !installer/*.iss
+!installer/*.patch
 installer/*.exe
 installer/*.zip
 *.log

@@ -21,19 +21,19 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable-x86_64-pc-windows-gnu
           components: clippy
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run tests
         run: cargo test --locked
@@ -57,23 +57,106 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+      - name: Prepare vendor bundle
+        shell: pwsh
+        env:
+          SPICETIFY_VERSION: "2.46.7"
+          SPICETIFY_SHA256: "C5A723D31EAE529BA13F6922A7A027124238C7F3DA7EDD182A73EAB03C447E9E"
+          LYRICS404_COMMIT: "e363d32bdbbb6dd8c6e9abdaa6c6d1d15f2f4d9a"
+          LYRICS404_SHA256: "F51578CF1E4A41BF3C9CE6F0B352DF632EE96AB501442539B4270736E72155C8"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $tmpRoot = Join-Path $env:RUNNER_TEMP "spotcensor-vendor"
+          $vendorDir = Join-Path $tmpRoot "bundle"
+          if (Test-Path -LiteralPath $tmpRoot) {
+            Remove-Item -LiteralPath $tmpRoot -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $vendorDir | Out-Null
+
+          $spZip = Join-Path $tmpRoot "spicetify.zip"
+          $spUrl = "https://github.com/spicetify/cli/releases/download/v$($env:SPICETIFY_VERSION)/spicetify-$($env:SPICETIFY_VERSION)-windows-x64.zip"
+          Invoke-WebRequest -Uri $spUrl -OutFile $spZip -UseBasicParsing
+          $spHash = (Get-FileHash -LiteralPath $spZip -Algorithm SHA256).Hash
+          if ($spHash -ne $env:SPICETIFY_SHA256) {
+            throw "spicetify SHA-256 mismatch: expected $($env:SPICETIFY_SHA256), got $spHash"
+          }
+          Expand-Archive -LiteralPath $spZip -DestinationPath (Join-Path $vendorDir "spicetify") -Force
+
+          $l4Zip = Join-Path $tmpRoot "404Lyrics.zip"
+          $l4Extract = Join-Path $tmpRoot "404Lyrics-extract"
+          $l4Url = "https://github.com/Chrisss666/404Lyrics/archive/$($env:LYRICS404_COMMIT).zip"
+          Invoke-WebRequest -Uri $l4Url -OutFile $l4Zip -UseBasicParsing
+          $l4Hash = (Get-FileHash -LiteralPath $l4Zip -Algorithm SHA256).Hash
+          if ($l4Hash -ne $env:LYRICS404_SHA256) {
+            throw "404Lyrics SHA-256 mismatch: expected $($env:LYRICS404_SHA256), got $l4Hash"
+          }
+          Expand-Archive -LiteralPath $l4Zip -DestinationPath $l4Extract -Force
+          $l4Source = Join-Path $l4Extract "404Lyrics-$($env:LYRICS404_COMMIT)"
+          if (-not (Test-Path -LiteralPath $l4Source)) {
+            throw "Extracted 404Lyrics directory missing"
+          }
+          $l4Dest = Join-Path $vendorDir "404Lyrics"
+          Move-Item -LiteralPath $l4Source -Destination $l4Dest
+
+          $patchFile = (Resolve-Path -LiteralPath "installer/404Lyrics-spotcensor.patch").Path
+          Push-Location $l4Dest
+          try {
+            git -c core.autocrlf=false apply --check $patchFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -c core.autocrlf=false apply --whitespace=nowarn $patchFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+          "VENDOR_BUNDLE=$vendorDir" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $candidates = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }),
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress --yes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\Build-Installer.ps1 -VendorBundle $env:VENDOR_BUNDLE -OutputDirectory dist
+
       - name: Package artifacts
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"').Matches[0].Groups[1].Value
+          if (!$ver) { throw 'Missing package version' }
+          $setupFile = "SpotCensor_Setup_$ver.exe"
+          if (-not (Test-Path -LiteralPath "dist/$setupFile")) {
+            throw "Missing installer: dist/$setupFile"
+          }
           New-Item -ItemType Directory -Force -Path dist, stage/extension | Out-Null
           Copy-Item target/release/SpotCensor.exe dist/SpotCensor.exe
           Copy-Item target/release/SpotCensor.exe, README.md, CHANGELOG.md stage/
           Copy-Item extension/spotcensor.js, extension/spotcensor-wave.js stage/extension/
           Compress-Archive -Path stage/* -DestinationPath dist/SpotCensor-windows-x64.zip -Force
-          $sums = foreach ($f in @("SpotCensor.exe", "SpotCensor-windows-x64.zip")) {
+          $sums = foreach ($f in @("SpotCensor.exe", "SpotCensor-windows-x64.zip", $setupFile)) {
             $h = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash
             "$h  $f"
           }
           $sums | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
 
       - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: SpotCensor-windows-x64
           path: dist/
@@ -87,13 +170,13 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Download workflow artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: SpotCensor-windows-x64
           path: dist
@@ -162,6 +245,10 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             Write-Host "Release $tag already exists. Keeping existing assets."
           } else {
-            gh release create $tag dist/SpotCensor.exe dist/SpotCensor-windows-x64.zip dist/SHA256SUMS.txt --target $env:GITHUB_SHA --title "SpotCensor $tag" --notes-file release_notes.md
+            $setupAsset = "dist/SpotCensor_Setup_$ver.exe"
+            if (-not (Test-Path -LiteralPath $setupAsset)) {
+              throw "Missing installer asset: $setupAsset"
+            }
+            gh release create $tag dist/SpotCensor.exe dist/SpotCensor-windows-x64.zip $setupAsset dist/SHA256SUMS.txt --target $env:GITHUB_SHA --title "SpotCensor $tag" --notes-file release_notes.md
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

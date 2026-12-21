@@ -1,0 +1,170 @@
+# SpotCensor compatibility patch for Chrisss666/404Lyrics v2.5 (e363d32bdbbb6dd8c6e9abdaa6c6d1d15f2f4d9a).
+# Modified date: 2026-12-12 (GPL-3.0 section 5a notice included in each modified file).
+# Purpose: support spotify:local: replaced tracks via window.__spotcensorGetOriginalTrackId and strip trailing " (*)".
+
+diff --git a/index.js b/index.js
+index b3f0adb..8c425d5 100644
+--- a/index.js
++++ b/index.js
+@@ -1,3 +1,4 @@
++/* Modified for SpotCensor (2026-12-12): support spotify:local: tracks and strip trailing " (*)". */
+ /* 404Lyrics - app entry point.
+  * Copyright (C) 2026 Christian Reitbauer-Rieger. Licensed under GPL-3.0 (see LICENSE).
+  *
+@@ -554,13 +555,14 @@ class LyricsApp extends react.Component {
+ 			return;
+ 		}
+ 
++		const supportedKind = info.kind === "track" || info.kind === "local";
+ 		this.safeSetState({
+ 			info,
+ 			data: null,
+ 			activeIndex: -1,
+ 			translations: EMPTY_TRANSLATIONS,
+ 			translationProvider: "",
+-			phase: info.kind === "track" ? "loading" : "unsupported",
++			phase: supportedKind ? "loading" : "unsupported",
+ 		});
+ 
+ 		// Colour extraction is decorative and independent: its failure or its
+@@ -571,18 +573,20 @@ class LyricsApp extends react.Component {
+ 			})
+ 			.catch(() => {});
+ 
+-		if (info.kind !== "track") return;
++		if (!supportedKind) return;
+ 
+ 		// Audio analysis feeds the fullscreen visualizer. Guarded by URI (not the
+ 		// lyrics token) so a lyrics re-fetch doesn't discard it; until it lands
+ 		// the visualizer runs on its synthetic signal.
+-		LXVisualizer.loadAnalysis(info.uri).then((an) => {
+-			if (!this._mounted || !an) return;
+-			const cur = this.state.info;
+-			if (!cur || cur.uri !== info.uri) return;
+-			this._analysis = an;
+-			this.syncViz();
+-		});
++		if (info.kind === "track") {
++			LXVisualizer.loadAnalysis(info.uri).then((an) => {
++				if (!this._mounted || !an) return;
++				const cur = this.state.info;
++				if (!cur || cur.uri !== info.uri) return;
++				this._analysis = an;
++				this.syncViz();
++			});
++		}
+ 
+ 		this.applyLyrics(info, token, signal);
+ 	}
+@@ -591,7 +595,7 @@ class LyricsApp extends react.Component {
+ 	// when the karaoke toggle changes the provider chain, or "Re-fetch lyrics".
+ 	refetchLyrics() {
+ 		const info = this.state.info;
+-		if (!info || info.kind !== "track") return;
++		if (!info || (info.kind !== "track" && info.kind !== "local")) return;
+ 		const token = ++this.token;
+ 		if (this.lyricsAbort) this.lyricsAbort.abort();
+ 		this.lyricsAbort = new AbortController();
+diff --git a/sidebar-lyrics.js b/sidebar-lyrics.js
+index 8a1ca5a..43bbb93 100644
+--- a/sidebar-lyrics.js
++++ b/sidebar-lyrics.js
+@@ -1,3 +1,4 @@
++/* Modified for SpotCensor (2026-12-12): support spotify:local: tracks and strip trailing " (*)". */
+ /* 404Lyrics - right sidebar mini lyrics box.
+  *
+  * Registered as `subfiles_extension`. Shows the current lyric line (with the
+@@ -190,7 +191,14 @@
+ 	}
+ 
+ 	async function fetchSpotifyLines(info) {
+-		const url = `https://spclient.wg.spotify.com/color-lyrics/v2/track/${info.uri.split(":")[2]}?format=json&vocalRemoval=false&market=from_token`;
++		const trackId =
++			info.uri.indexOf("spotify:local:") === 0
++				? (typeof window.__spotcensorGetOriginalTrackId === "function"
++						? window.__spotcensorGetOriginalTrackId(info.uri, info.title, info.artist)
++						: "")
++				: info.uri.split(":")[2];
++		if (!trackId) return null;
++		const url = `https://spclient.wg.spotify.com/color-lyrics/v2/track/${trackId}?format=json&vocalRemoval=false&market=from_token`;
+ 		const body = await Spicetify.CosmosAsync.get(url);
+ 		const ly = body && body.lyrics;
+ 		if (!ly || !Array.isArray(ly.lines) || !ly.lines.length) return null;
+@@ -255,11 +263,14 @@
+ 
+ 	function trackInfo() {
+ 		const item = Spicetify.Player.data && Spicetify.Player.data.item;
+-		if (!item || item.type !== "track" || !item.uri || item.uri.indexOf("spotify:track:") !== 0) return null;
++		if (!item || !item.uri) return null;
++		if (item.uri.indexOf("spotify:track:") !== 0 && item.uri.indexOf("spotify:local:") !== 0) return null;
+ 		const md = item.metadata || {};
++		const rawTitle = item.name || md.title || "";
++		const title = rawTitle.replace(/\s*\(\*\)\s*$/, "").trim() || rawTitle;
+ 		return {
+ 			uri: item.uri,
+-			title: item.name || md.title || "",
++			title,
+ 			artist: (item.artists && item.artists[0] && item.artists[0].name) || md.artist_name || "",
+ 			album: (item.album && item.album.name) || md.album_title || "",
+ 			durationMs: (item.duration && item.duration.milliseconds) || Number(md.duration) || 0,
+diff --git a/src/player.js b/src/player.js
+index 3255102..50428b3 100644
+--- a/src/player.js
++++ b/src/player.js
+@@ -1,3 +1,4 @@
++/* Modified for SpotCensor (2026-12-12): support spotify:local: tracks and strip trailing " (*)". */
+ /* 404Lyrics - Spotify player integration.
+  *
+  * The single place that touches `Spicetify.Player`. Everything the rest of the
+@@ -40,12 +41,21 @@ const LXPlayer = (() => {
+ 		if (!Number.isFinite(durationMs) || durationMs <= 0) durationMs = Number(meta.duration) || 0;
+ 
+ 		const artist = meta.artist_name || (item.artists && item.artists[0] && item.artists[0].name) || "";
++		const rawTitle = item.name || meta.title || "Unknown";
++		const title = rawTitle.replace(/\s*\(\*\)\s*$/, "").trim() || rawTitle;
++		const kind = kindOf(uri);
++		const id =
++			kind === "local"
++				? (typeof window.__spotcensorGetOriginalTrackId === "function"
++						? window.__spotcensorGetOriginalTrackId(uri, title, artist) || ""
++						: "")
++				: uri.split(":")[2] || "";
+ 
+ 		return {
+ 			uri,
+-			id: uri.split(":")[2] || "",
+-			kind: kindOf(uri),
+-			title: item.name || meta.title || "Unknown",
++			id,
++			kind,
++			title,
+ 			artist,
+ 			album: (item.album && item.album.name) || meta.album_title || "",
+ 			durationMs,
+diff --git a/src/providers.js b/src/providers.js
+index 87c01b0..86f581e 100644
+--- a/src/providers.js
++++ b/src/providers.js
+@@ -1,3 +1,4 @@
++/* Modified for SpotCensor (2026-12-12): support spotify:local: tracks and strip trailing " (*)". */
+ /* 404Lyrics - lyrics retrieval.
+  *
+  * Providers, tried in order (see fetchLyrics for the full rationale):
+@@ -186,7 +187,7 @@ const LXProviders = (() => {
+ 	}
+ 
+ 	async function spotify(info) {
+-		if (info.kind !== "track" || !info.id) return null;
++		if ((info.kind !== "track" && info.kind !== "local") || !info.id) return null;
+ 
+ 		const url = `https://spclient.wg.spotify.com/color-lyrics/v2/track/${info.id}?format=json&vocalRemoval=false&market=from_token`;
+ 		const body = await Spicetify.CosmosAsync.get(url);
+@@ -331,7 +332,7 @@ const LXProviders = (() => {
+ 	 */
+ 	async function fetchLyrics(info, signal, opts) {
+ 		const base = { uri: info.uri, lines: [], language: "", provider: "", copyright: "" };
+-		if (!info || info.kind !== "track") return { ...base, kind: "unsupported" };
++		if (!info || (info.kind !== "track" && info.kind !== "local")) return { ...base, kind: "unsupported" };
+ 
+ 		const chain = [];
+ 		if (opts && opts.karaoke) chain.push(neteaseKaraoke);
