@@ -381,13 +381,16 @@
                 const origPlay = PlayerAPI.play;
                 const wrappedPlay = function (context, origin, options) {
                     try {
-                        const targetUri =
-                            (options && options.skipTo && options.skipTo.uri) ||
-                            (context && typeof context.uri === "string" && /^spotify:(?:track|local):/.test(context.uri)
-                                ? context.uri
-                                : "");
-                        if (targetUri) {
-                            lastPlayIntent = { uri: targetUri, at: Date.now() };
+                        if (internalPlayerCallDepth === 0) {
+                            lastUserActionAt = Date.now();
+                            const targetUri =
+                                (options && options.skipTo && options.skipTo.uri) ||
+                                (context && typeof context.uri === "string" && /^spotify:(?:track|local):/.test(context.uri)
+                                    ? context.uri
+                                    : "");
+                            if (targetUri) {
+                                lastPlayIntent = { uri: targetUri, at: Date.now() };
+                            }
                         }
                     } catch (_) {}
                     return origPlay.apply(this, arguments);
@@ -400,9 +403,12 @@
                 const origSkipTo = PlayerAPI.skipTo;
                 const wrappedSkipTo = function (track) {
                     try {
-                        const targetUri = track && typeof track.uri === "string" ? track.uri : "";
-                        if (targetUri) {
-                            lastPlayIntent = { uri: targetUri, at: Date.now() };
+                        if (internalPlayerCallDepth === 0) {
+                            lastUserActionAt = Date.now();
+                            const targetUri = track && typeof track.uri === "string" ? track.uri : "";
+                            if (targetUri) {
+                                lastPlayIntent = { uri: targetUri, at: Date.now() };
+                            }
                         }
                     } catch (_) {}
                     return origSkipTo.apply(this, arguments);
@@ -415,12 +421,15 @@
                 const origSkipNext = PlayerAPI.skipToNext;
                 const wrappedSkipNext = function () {
                     try {
-                        const candidate =
-                            currentQueueSnapshot[0] ||
-                            (Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks)
-                                ? extractBasicTrackInfo(Spicetify.Queue.nextTracks[0])
-                                : null);
-                        lastSkipDirection = { dir: "next", candidate, at: Date.now() };
+                        if (internalPlayerCallDepth === 0) {
+                            lastUserActionAt = Date.now();
+                            const candidate =
+                                currentQueueSnapshot[0] ||
+                                (Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks)
+                                    ? extractBasicTrackInfo(Spicetify.Queue.nextTracks[0])
+                                    : null);
+                            lastSkipDirection = { dir: "next", candidate, at: Date.now() };
+                        }
                     } catch (_) {}
                     return origSkipNext.apply(this, arguments);
                 };
@@ -432,11 +441,14 @@
                 const origSkipPrev = PlayerAPI.skipToPrevious;
                 const wrappedSkipPrev = function () {
                     try {
-                        const candidate =
-                            prevItemsSnapshot.length > 0
-                                ? prevItemsSnapshot[prevItemsSnapshot.length - 1]
-                                : null;
-                        lastSkipDirection = { dir: "prev", candidate, at: Date.now() };
+                        if (internalPlayerCallDepth === 0) {
+                            lastUserActionAt = Date.now();
+                            const candidate =
+                                prevItemsSnapshot.length > 0
+                                    ? prevItemsSnapshot[prevItemsSnapshot.length - 1]
+                                    : null;
+                            lastSkipDirection = { dir: "prev", candidate, at: Date.now() };
+                        }
                     } catch (_) {}
                     return origSkipPrev.apply(this, arguments);
                 };
@@ -453,6 +465,7 @@
             if (!row) return;
             const info = extractTracklistRowLabel(row);
             if (info) {
+                lastUserActionAt = Date.now();
                 lastClickedRowTrack = {
                     uri: info.uri || "",
                     artist: info.artist || "",

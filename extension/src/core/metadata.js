@@ -440,6 +440,22 @@
             const hit = enrichCandidateWithCache(lastRawError);
             if (hit) return withSource(hit, "error");
         }
+        if (
+            activeSwapAttempt &&
+            now - activeSwapAttempt.at <= 3500 &&
+            !(lastRawError && lastRawError.uri && now - lastRawError.at <= UNAVAILABLE_SIGNAL_TTL_MS) &&
+            now - lastUserActionAt > 1200
+        ) {
+            const hit =
+                enrichCandidateWithCache({ uri: activeSwapAttempt.localUri, artist: "", title: "" }) || {
+                    uri: activeSwapAttempt.localUri,
+                    artist: "",
+                    title: "",
+                    album: "",
+                    durationMs: 0,
+                };
+            return withSource(hit, "swap_attempt");
+        }
         if (lastClickedRowTrack && now - lastClickedRowTrack.at <= UNAVAILABLE_SIGNAL_TTL_MS) {
             const hit = enrichCandidateWithCache(lastClickedRowTrack);
             if (hit) return withSource(hit, "click");

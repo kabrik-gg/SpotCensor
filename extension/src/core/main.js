@@ -49,6 +49,13 @@
                     e.target.closest('[data-testid="control-button-skip-back"]')
                 ) {
                     lastBackIntentAt = Date.now();
+                    lastUserActionAt = Date.now();
+                } else if (
+                    e.target &&
+                    typeof e.target.closest === "function" &&
+                    e.target.closest('[data-testid="control-button-skip-forward"]')
+                ) {
+                    lastUserActionAt = Date.now();
                 }
             },
             { capture: true, passive: true }

@@ -4,14 +4,29 @@
         const currentItem = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
         const curRawUri = (currentItem && (currentItem.uri || (currentItem.contextTrack && currentItem.contextTrack.uri))) || "";
         const prevSeenUri = lastSeenUri;
+        let deferForActiveRecovery = false;
         if (curRawUri) {
             lastSeenUri = curRawUri;
             if (curRawUri !== prevSeenUri && curRawUri !== installingReplacementUri && isRealTrackUri(curRawUri)) {
-                unavailableRecoveryOpId += 1;
+                const recentUserAction = Date.now() - lastUserActionAt < 1500;
+                const isAutoSkipDuringRecovery = Boolean(
+                    activeRecoveryMeta &&
+                    Date.now() - activeRecoveryMeta.startedAt < 2500 &&
+                    !recentUserAction &&
+                    curRawUri !== activeRecoveryMeta.candidateUri &&
+                    (!activeRecoveryMeta.autoSkippedToUri || activeRecoveryMeta.autoSkippedToUri === curRawUri)
+                );
+                if (isAutoSkipDuringRecovery) {
+                    activeRecoveryMeta.autoSkippedToUri = curRawUri;
+                    deferForActiveRecovery = true;
+                } else {
+                    unavailableRecoveryOpId += 1;
+                }
             }
         }
         scheduleCoverArtSync();
         void syncLocalLikeButton();
+        if (deferForActiveRecovery) return;
 
         const meta = extractTrackMeta(currentItem);
         if (!meta) {
@@ -26,6 +41,9 @@
         const now = Date.now();
         if (daemonOnline && !enabled) return;
         if (meta.uri === tempBypassUri && now < tempBypassUntil) {
+            return;
+        }
+        if (isFailedLocalBypassed(meta.uri)) {
             return;
         }
         if (
@@ -270,8 +288,26 @@
                         window.__spotcensorWaveRegisterReplacement(meta.uri, localTrack.uri);
                     } catch (_) {}
                 }
-                const swapped = await swapToLocalTrack(localTrack.uri, isStillCurrent);
+                const swapStartedAt = Date.now();
+                const swapped = await swapToLocalTrack(localTrack.uri, isStillCurrent, { origUri: meta.uri });
                 extLog(swapped ? "info" : "warn", `Swap ${swapped ? "succeeded" : "did not verify"} for ${localTrack.uri}`);
+                if (!swapped) {
+                    if (
+                        lastSwapAutoSkippedTo &&
+                        lastSwapAutoSkippedTo.origUri === meta.uri &&
+                        lastSwapAutoSkippedTo.localUri === localTrack.uri &&
+                        Date.now() - lastSwapAutoSkippedTo.at < 3000 &&
+                        Date.now() - lastUserActionAt > 1000
+                    ) {
+                        const skippedToUri = lastSwapAutoSkippedTo.skippedToUri;
+                        lastSwapAutoSkippedTo = null;
+                        await revertFailedLocalSwap(meta.uri, localTrack.uri, skippedToUri, () => enabled);
+                        return;
+                    }
+                    if (getCurrentPlayingUri() === meta.uri && lastLocalFailureAt >= swapStartedAt) {
+                        markFailedLocalBypass(meta.uri);
+                    }
+                }
                 if (swapped) {
                     lastSwappedOrigUri = meta.uri;
                     lastSwappedLocalUri = localTrack.uri;

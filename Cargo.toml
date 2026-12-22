@@ -1,6 +1,6 @@
 [package]
 name = "spotcensor"
-version = "1.1.9"
+version = "1.2.0"
 edition = "2021"
 description = "Uncensored Spotify track & lyrics replacement service for Windows"
 

@@ -190,6 +190,29 @@
     }
   };
 
+  window.__spotcensorWaveUnregisterReplacement = (origUri, localUri, autoSkippedUri) => {
+    if (localUri && replacementOrigByUri.get(localUri) === origUri) {
+      replacementOrigByUri.delete(localUri);
+    }
+    if (origUri && (!localUri || origToReplacementByUri.get(origUri) === localUri)) {
+      origToReplacementByUri.delete(origUri);
+    }
+    if (
+      waveSessionActive &&
+      origUri &&
+      autoSkippedUri &&
+      waveHistoryIndex >= 1 &&
+      waveHistory[waveHistoryIndex] === autoSkippedUri &&
+      waveHistory[waveHistoryIndex - 1] === origUri
+    ) {
+      waveHistory.pop();
+      waveHistoryIndex -= 1;
+      if (queuedWaveUris[0] !== autoSkippedUri) {
+        queuedWaveUris = [autoSkippedUri, ...queuedWaveUris.filter((u) => u !== autoSkippedUri)];
+      }
+    }
+  };
+
   async function resolvePlayableWaveUri(canonicalUri) {
     if (!canonicalUri) return "";
     const rep = origToReplacementByUri.get(canonicalUri);

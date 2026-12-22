@@ -1,4 +1,4 @@
-    async function tryRecoverViaSpotCensorDb(candidate, opId) {
+    async function tryRecoverViaSpotCensorDb(candidate, opId, requeueCurrentUri = "") {
         if (!candidate) return false;
         if (!daemonOnline) {
             await fetchStatus();
@@ -77,7 +77,10 @@
 
             lastHandledUri = uri || localTrack.uri;
             lastHandledAt = Date.now();
-            const swapped = await swapToLocalTrack(localTrack.uri, () => enabled && opId === unavailableRecoveryOpId);
+            const swapped = await swapToLocalTrack(localTrack.uri, () => enabled && opId === unavailableRecoveryOpId, {
+                origUri: uri,
+                requeueCurrentUri,
+            });
             if (swapped && getCurrentPlayingUri() === localTrack.uri && !Spicetify.Player.isPlaying()) {
                 Spicetify.Player.play();
             }
@@ -97,7 +100,7 @@
         }
     }
 
-    async function tryRecoverViaSoundCloud(candidate, isStillValid, saveToAutomatic = true, manual = false) {
+    async function tryRecoverViaSoundCloud(candidate, isStillValid, saveToAutomatic = true, manual = false, requeueCurrentUri = "") {
         if (!candidate) return { ok: false, res: null };
         if (!daemonOnline) {
             await fetchStatus();
@@ -164,7 +167,10 @@
 
             lastHandledUri = uri || localTrack.uri;
             lastHandledAt = Date.now();
-            const swapped = await swapToLocalTrack(localTrack.uri, stillValid);
+            const swapped = await swapToLocalTrack(localTrack.uri, stillValid, {
+                origUri: uri,
+                requeueCurrentUri,
+            });
             if (swapped && getCurrentPlayingUri() === localTrack.uri && !Spicetify.Player.isPlaying()) {
                 Spicetify.Player.play();
             }
@@ -251,32 +257,80 @@
         void showUnavailableWindowsToast(baseMessage, candidate);
     }
 
+    async function revertFailedLocalSwap(origUri, localUri, autoSkippedToUri, valid) {
+        if (!enabled || !origUri || !origUri.startsWith("spotify:track:")) return false;
+        markFailedLocalBypass(origUri);
+        tempBypassUri = origUri;
+        tempBypassUntil = Date.now() + 30000;
+        lastSwappedOrigUri = "";
+        lastSwappedLocalUri = "";
+        if (activeSwapAttempt && activeSwapAttempt.localUri === localUri) {
+            activeSwapAttempt = null;
+        }
+        if (typeof window.__spotcensorWaveUnregisterReplacement === "function") {
+            try {
+                window.__spotcensorWaveUnregisterReplacement(origUri, localUri, autoSkippedToUri || "");
+            } catch (_) {}
+        }
+        if (getCurrentPlayingUri() === origUri) {
+            if (!Spicetify.Player.isPlaying()) {
+                Spicetify.Player.play();
+            }
+            notify("SpotCensor: локальный файл недоступен — играет версия с цензурой");
+            return true;
+        }
+        installingReplacementUri = origUri;
+        try {
+            const curUri = getCurrentPlayingUri();
+            const requeueUri =
+                autoSkippedToUri && autoSkippedToUri !== origUri && autoSkippedToUri !== localUri
+                    ? autoSkippedToUri
+                    : curUri && curUri !== origUri && curUri !== localUri
+                      ? curUri
+                      : "";
+            const reverted = await playReplacementTrackUri(origUri, valid, { requeueCurrentUri: requeueUri });
+            if (reverted) {
+                notify("SpotCensor: локальный файл недоступен — играет версия с цензурой");
+            }
+            return Boolean(reverted);
+        } finally {
+            if (installingReplacementUri === origUri) {
+                installingReplacementUri = "";
+            }
+        }
+    }
+
     async function runUnavailableRecovery(initialCandidate, opId, key) {
         let candidate = enrichCandidateWithCache(initialCandidate);
         let recovered = false;
 
         try {
             if (!candidate || !enabled) return false;
-            const uri = resolveOriginalUri(candidate.uri) || candidate.uri || "";
-            const policy = await apiPost("/api/recovery", { uri, title: candidate.title || "" }).catch(() => null);
             const valid = () => enabled && opId === unavailableRecoveryOpId;
-            if (!policy?.allowed || !valid()) return false;
 
             if (candidate.uri && candidate.uri.startsWith("spotify:local:")) {
                 lastLocalFailureAt = Date.now();
-                const origUri = resolveOriginalUri(candidate.uri);
+                const origUri =
+                    (activeSwapAttempt && activeSwapAttempt.localUri === candidate.uri && activeSwapAttempt.origUri) ||
+                    resolveOriginalUri(candidate.uri) ||
+                    (lastSwappedLocalUri === candidate.uri ? lastSwappedOrigUri : "");
                 if (origUri && origUri.startsWith("spotify:track:")) {
-                    tempBypassUri = origUri;
-                    tempBypassUntil = Date.now() + 15000;
+                    const autoSkipped =
+                        (activeRecoveryMeta && activeRecoveryMeta.opId === opId && activeRecoveryMeta.autoSkippedToUri) || "";
                     extLog("warn", `Local replacement failed to play, reverting to Spotify original: ${origUri}`);
-                    installingReplacementUri = origUri;
-                    const reverted = await playReplacementTrackUri(origUri, valid);
-                    recovered = Boolean(reverted);
+                    recovered = await revertFailedLocalSwap(origUri, candidate.uri, autoSkipped, valid);
                 } else {
                     extLog("warn", `Local track failed to play, skipping recovery loop: ${candidate.uri}`);
                 }
                 return recovered;
             }
+
+            const uri = resolveOriginalUri(candidate.uri) || candidate.uri || "";
+            const policy = await apiPost("/api/recovery", { uri, title: candidate.title || "" }).catch(() => null);
+            if (!policy?.allowed || !valid()) return false;
+
+            const autoSkippedUri = () =>
+                (activeRecoveryMeta && activeRecoveryMeta.opId === opId && activeRecoveryMeta.autoSkippedToUri) || "";
 
             if (
                 candidate.uri &&
@@ -298,7 +352,7 @@
             }
 
             if (opId !== unavailableRecoveryOpId) return false;
-            if (await tryRecoverViaSpotCensorDb(candidate, opId)) {
+            if (await tryRecoverViaSpotCensorDb(candidate, opId, autoSkippedUri())) {
                 recovered = true;
                 return true;
             }
@@ -311,12 +365,21 @@
                         window.__spotcensorWaveRegisterReplacement(candidate.uri, relink.uri);
                     } catch (_) {}
                 }
+                if (relink.explicit) {
+                    markResolvedExplicit(relink.uri);
+                    tempBypassUri = relink.uri;
+                    tempBypassUntil = Date.now() + 15000;
+                }
                 const label = formatTrackLabel(relink) || formatTrackLabel(candidate);
                 extLog("info", `Relinked unavailable track in Spotify: ${label} (${candidate.uri || "none"} -> ${relink.uri})`);
                 installingReplacementUri = relink.uri;
-                const ok = await playReplacementTrackUri(relink.uri, valid);
+                const ok = await playReplacementTrackUri(relink.uri, valid, { requeueCurrentUri: autoSkippedUri() });
                 if (ok) {
-                    notify(`SpotCensor: включена доступная версия (${label})`);
+                    notify(
+                        relink.explicit
+                            ? `SpotCensor: включена доступная версия (${label})`
+                            : `SpotCensor: включена версия с цензурой (${label})`
+                    );
                     recovered = true;
                     return true;
                 }
@@ -340,7 +403,9 @@
                 const scAttempt = await tryRecoverViaSoundCloud(
                     candidate,
                     valid,
-                    true
+                    true,
+                    false,
+                    autoSkippedUri()
                 );
                 if (scAttempt.ok) {
                     const label = formatTrackLabel(candidate) || (scAttempt.res && scAttempt.res.scTitle) || "";
@@ -351,6 +416,11 @@
             }
             return false;
         } finally {
+            const skippedUri =
+                activeRecoveryMeta && activeRecoveryMeta.opId === opId ? activeRecoveryMeta.autoSkippedToUri : "";
+            if (activeRecoveryMeta && activeRecoveryMeta.opId === opId) {
+                activeRecoveryMeta = null;
+            }
             installingReplacementUri = "";
             if (key) {
                 if (recovered || opId === unavailableRecoveryOpId) {
@@ -368,6 +438,9 @@
                         showDeferredUnavailableToast(active.deferredMessage, candidate || active.candidate);
                     }
                 }
+            }
+            if (!recovered && opId === unavailableRecoveryOpId && skippedUri && getCurrentPlayingUri() === skippedUri) {
+                queueMicrotask(() => void onSongChange());
             }
         }
     }
@@ -409,6 +482,12 @@
         }
 
         const opId = ++unavailableRecoveryOpId;
+        activeRecoveryMeta = {
+            opId,
+            candidateUri: candidate.uri || "",
+            startedAt: now,
+            autoSkippedToUri: "",
+        };
         activeRecoveries.set(key, {
             opId,
             deferredMessage: deferredMessage || null,

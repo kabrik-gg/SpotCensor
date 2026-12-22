@@ -464,3 +464,119 @@ test('core onSongChange does not debounce returning to a track within 3s and reg
   await onSongChange();
   assert.deepEqual(registered, ['spotify:track:orig111111111111111111', 'spotify:local:Artist:Album:Song:180']);
 }));
+
+test('local failure survives auto-skip, reverts to censored original, preserves NEXT, and bypasses re-swap', () => run(async () => {
+  enabled = true;
+  scheduleCoverArtSync = () => {};
+  syncLocalLikeButton = async () => {};
+  notify = () => {};
+  extLog = () => {};
+  let apiRecoveryCalls = 0;
+  apiPost = async (url) => {
+    if (url === '/api/recovery') apiRecoveryCalls++;
+    return { allowed: true };
+  };
+  let unregistered = null;
+  window.__spotcensorWaveUnregisterReplacement = (orig, loc, skipped) => {
+    unregistered = [orig, loc, skipped];
+  };
+  const origUri = 'spotify:track:orig111111111111111111';
+  const localUri = 'spotify:local:Artist:Album:Song:180';
+  const nextUri = 'spotify:track:next222222222222222222';
+  resolveOriginalUri = (u) => (u === localUri ? origUri : u);
+  let inserted = null;
+  Spicetify.Queue.nextTracks = [{ uri: 'spotify:track:after33333333333333333', uid: 'q1' }];
+  Spicetify.Platform.PlayerAPI = {
+    insertIntoQueue: async (items) => { inserted = items; },
+    skipToNext: async () => { Spicetify.Player.data.item.uri = origUri; },
+  };
+  // Simulate Spotify auto-skipping to NEXT synchronously when the local track fails,
+  // before scheduling recovery (or right before revert completes).
+  Spicetify.Player.data.item = { uri: localUri, name: 'Song', artists: [{ name: 'Artist' }] };
+  lastSeenUri = localUri;
+  lastUserActionAt = 0;
+
+  // Test 1: auto-skip happens synchronously right after scheduleUnavailableRecovery
+  scheduleUnavailableRecovery({ uri: localUri, title: 'Song', artist: 'Artist' });
+  Spicetify.Player.data.item = { uri: nextUri, name: 'Next', artists: [{ name: 'Other' }] };
+  await onSongChange();
+
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(apiRecoveryCalls, 0);
+  assert.equal(inserted[0].uri, origUri);
+  assert.equal(unregistered[0], origUri);
+  assert.equal(unregistered[1], localUri);
+  assert.equal(isFailedLocalBypassed(origUri), true);
+  assert.equal(window.__spotcensorIsTempBypassed(origUri), true);
+
+  // Test 2: revertFailedLocalSwap invoked while already on NEXT preserves NEXT in queue and unregisters it.
+  inserted = null;
+  unregistered = null;
+  Spicetify.Player.data.item = { uri: nextUri, name: 'Next', artists: [{ name: 'Other' }] };
+  await revertFailedLocalSwap(origUri, localUri, nextUri, () => true);
+  assert.deepEqual(inserted, [{ uri: origUri }, { uri: nextUri }]);
+  assert.deepEqual(unregistered, [origUri, localUri, nextUri]);
+}));
+
+test('manual user action during recovery cancels active recovery', () => run(() => {
+  enabled = true;
+  scheduleCoverArtSync = () => {};
+  syncLocalLikeButton = async () => {};
+  const origUri = 'spotify:track:orig111111111111111111';
+  const userUri = 'spotify:track:user222222222222222222';
+  activeRecoveryMeta = { opId: 5, candidateUri: origUri, startedAt: Date.now(), autoSkippedToUri: '' };
+  unavailableRecoveryOpId = 5;
+  lastSeenUri = origUri;
+  lastUserActionAt = Date.now();
+  Spicetify.Player.data.item = { uri: userUri, name: 'UserChoice', artists: [{ name: 'Artist' }] };
+
+  void onSongChange();
+  assert.equal(unavailableRecoveryOpId, 6);
+  assert.equal(activeRecoveryMeta.autoSkippedToUri, '');
+}));
+
+test('findSpotifyRelinkTrack matches censored and asterisk-masked titles when explicit not required', () => run(async () => {
+  Spicetify.CosmosAsync = {
+    get: async () => ({
+      tracks: {
+        items: [
+          { uri: 'spotify:track:censored1', name: 'Сука - Цензурная версия', artists: [{ name: 'Artist' }], duration_ms: 180000, is_playable: true, explicit: false },
+          { uri: 'spotify:track:masked1', name: 'С**а', artists: [{ name: 'Artist' }], duration_ms: 180000, is_playable: true, explicit: false },
+        ],
+      },
+    }),
+  };
+  const hit1 = await findSpotifyRelinkTrack({ uri: 'spotify:track:orig', title: 'Сука', artist: 'Artist', durationMs: 180000 });
+  assert.equal(hit1 && hit1.uri, 'spotify:track:censored1');
+  assert.equal(hit1 && hit1.explicit, false);
+
+  Spicetify.CosmosAsync = {
+    get: async () => ({
+      tracks: {
+        items: [
+          { uri: 'spotify:track:masked1', name: 'С**а', artists: [{ name: 'Artist' }], duration_ms: 180000, is_playable: true, explicit: false },
+        ],
+      },
+    }),
+  };
+  const hit2 = await findSpotifyRelinkTrack({ uri: 'spotify:track:orig', title: 'Сука', artist: 'Artist', durationMs: 180000 });
+  assert.equal(hit2 && hit2.uri, 'spotify:track:masked1');
+}));
+
+test('wave unregister clears broken local mapping and rolls back transient auto-skip history', () => run(() => {
+  waveSessionActive = true;
+  const origUri = 'spotify:track:1111111111111111111111';
+  const localUri = 'spotify:local:Artist:Album:Song:180';
+  const nextUri = 'spotify:track:2222222222222222222222';
+  waveHistory = [origUri, nextUri];
+  waveHistoryIndex = 1;
+  queuedWaveUris = ['spotify:track:3333333333333333333333'];
+  window.__spotcensorWaveRegisterReplacement(origUri, localUri);
+
+  window.__spotcensorWaveUnregisterReplacement(origUri, localUri, nextUri);
+  assert.equal(origToReplacementByUri.has(origUri), false);
+  assert.equal(replacementOrigByUri.has(localUri), false);
+  assert.deepEqual(waveHistory, [origUri]);
+  assert.equal(waveHistoryIndex, 0);
+  assert.equal(queuedWaveUris[0], nextUri);
+}, true));

@@ -64,6 +64,7 @@
             async (uris) => {
                 try {
                     await apiPost("/api/ignore", { uri: uris[0], ignore: false });
+                    clearFailedLocalBypass(uris[0]);
                     Spicetify.showNotification("SpotCensor: подмена снова включена");
                 } catch (_) {
                     Spicetify.showNotification("SpotCensor: служба не запущена", true);
@@ -112,6 +113,7 @@
 
                 Spicetify.showNotification("SpotCensor: ищу оригинал на SoundCloud...");
                 if (op !== currentOpId) return;
+                clearFailedLocalBypass(targetUri);
                 const result = await tryRecoverViaSoundCloud(candidate, () => enabled && op === currentOpId, true, true);
                 if (result.ok) {
                     Spicetify.showNotification(result.res?.savedToAutomatic
@@ -135,6 +137,7 @@
                 if (name === null) return;
                 try {
                     await apiPost("/api/custom", {uri, fileName: name.trim() || null});
+                    clearFailedLocalBypass(uri);
                     Spicetify.showNotification(name.trim() ? "Файл выбран" : "Привязка сброшена");
                 } catch (_) {
                     Spicetify.showNotification("Не удалось сохранить привязку. Проверьте имя файла.", true);
@@ -167,6 +170,7 @@
             async () => {
                 try {
                     await apiPost("/api/sync", {});
+                    clearFailedLocalBypass();
                     lyricsCache.clear();
                     Spicetify.showNotification("SpotCensor: обновление базы запущено");
                 } catch (_) {

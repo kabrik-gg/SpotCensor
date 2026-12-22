@@ -27,8 +27,49 @@
     let lastBackIntentAt = 0;
     let tempBypassUri = "";
     let tempBypassUntil = 0;
+    const FAILED_LOCAL_BYPASS_TTL_MS = 30 * 60 * 1000;
+    const failedLocalBypassUris = new Map();
+    let internalPlayerCallDepth = 0;
+    let lastUserActionAt = 0;
+    let activeSwapAttempt = null;
+    let lastSwapAutoSkippedTo = null;
+    let activeRecoveryMeta = null;
+
+    function markFailedLocalBypass(uri) {
+        if (!uri || !uri.startsWith("spotify:track:")) return;
+        if (failedLocalBypassUris.size >= 200) {
+            failedLocalBypassUris.delete(failedLocalBypassUris.keys().next().value);
+        }
+        failedLocalBypassUris.set(uri, Date.now());
+    }
+
+    function isFailedLocalBypassed(uri) {
+        if (!uri) return false;
+        const at = failedLocalBypassUris.get(uri);
+        if (!at) return false;
+        if (Date.now() - at > FAILED_LOCAL_BYPASS_TTL_MS) {
+            failedLocalBypassUris.delete(uri);
+            return false;
+        }
+        return true;
+    }
+
+    function clearFailedLocalBypass(uri) {
+        if (uri) failedLocalBypassUris.delete(uri);
+        else failedLocalBypassUris.clear();
+    }
+
+    async function runInternalPlayerCall(fn) {
+        internalPlayerCallDepth += 1;
+        try {
+            return await fn();
+        } finally {
+            internalPlayerCallDepth = Math.max(0, internalPlayerCallDepth - 1);
+        }
+    }
+
     window.__spotcensorIsTempBypassed = (uri) =>
-        Boolean(uri && uri === tempBypassUri && Date.now() < tempBypassUntil);
+        Boolean(uri && ((uri === tempBypassUri && Date.now() < tempBypassUntil) || isFailedLocalBypassed(uri)));
 
     function notify(message, isError = false) {
         if (isError) {
@@ -97,6 +138,7 @@
             dbReady = Boolean(st.ready);
             dbSyncing = Boolean(st.syncing);
             if (retry) lyricsCache.clear();
+            if (generation !== null && generation !== st.generation) failedLocalBypassUris.clear();
             if (!st.enabled && enabled) unavailableRecoveryOpId++;
             if (retry && st.enabled && Spicetify.Player.isPlaying() && pendingMatch && pendingMatch === getCurrentPlayingUri()
                 && (Spicetify.Player.getProgress?.() || 0) < 30000) {

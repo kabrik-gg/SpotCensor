@@ -38,8 +38,19 @@
         try { await Spicetify.removeFromQueue?.(added); } catch (_) {}
     }
 
-    async function swapToLocalTrack(localUri, valid) {
+    async function swapToLocalTrack(localUri, valid, opts = {}) {
         const original = getCurrentPlayingUri();
+        const origTrackUri = (opts && typeof opts.origUri === "string" && opts.origUri) || original;
+        const requeueCurrentUri =
+            opts &&
+            typeof opts.requeueCurrentUri === "string" &&
+            isRealTrackUri(opts.requeueCurrentUri) &&
+            opts.requeueCurrentUri !== localUri &&
+            original === opts.requeueCurrentUri
+                ? opts.requeueCurrentUri
+                : "";
+        const items = requeueCurrentUri ? [{ uri: localUri }, { uri: requeueCurrentUri }] : [{ uri: localUri }];
+        lastSwapAutoSkippedTo = null;
         const active = () => valid() && getCurrentPlayingUri() === original;
         if (!active()) return false;
         const PlayerAPI = Spicetify.Platform?.PlayerAPI;
@@ -51,18 +62,59 @@
         // 1. Preferred: insert directly before next real queued track and skip, preserving album/playlist context.
         if (PlayerAPI && typeof PlayerAPI.insertIntoQueue === "function" && beforeTarget && beforeTarget.uri) {
             try {
-                await PlayerAPI.insertIntoQueue([{ uri: localUri }], { before: beforeTarget });
+                await PlayerAPI.insertIntoQueue(items, { before: beforeTarget });
                 if (!active()) {
                     if (getCurrentPlayingUri() === localUri) return true;
                     await undoStaleInsertion(localUri, existing);
                     return false;
                 }
-                if (typeof PlayerAPI.skipToNext === "function") {
-                    await PlayerAPI.skipToNext();
-                } else {
-                    Spicetify.Player.next();
+                activeSwapAttempt = {
+                    origUri: origTrackUri,
+                    localUri,
+                    beforeUri: beforeTarget.uri,
+                    at: Date.now(),
+                };
+                await runInternalPlayerCall(async () => {
+                    if (typeof PlayerAPI.skipToNext === "function") {
+                        await PlayerAPI.skipToNext();
+                    } else {
+                        Spicetify.Player.next();
+                    }
+                });
+                const skipStartedAt = Date.now();
+                const deadline = skipStartedAt + 1200;
+                while (Date.now() < deadline) {
+                    const curUri = getCurrentPlayingUri();
+                    if (curUri === localUri) {
+                        return true;
+                    }
+                    if (
+                        curUri &&
+                        curUri !== original &&
+                        curUri !== localUri &&
+                        Date.now() - lastUserActionAt > 1000
+                    ) {
+                        const localStillQueued = (Spicetify.Queue?.nextTracks || []).some(
+                            (x) => (x.contextTrack || x).uri === localUri
+                        );
+                        if (
+                            !localStillQueued &&
+                            (lastLocalFailureAt >= activeSwapAttempt.at ||
+                                (lastRawError && lastRawError.at >= activeSwapAttempt.at) ||
+                                (curUri === beforeTarget.uri && Date.now() - skipStartedAt >= 320))
+                        ) {
+                            lastSwapAutoSkippedTo = {
+                                origUri: origTrackUri,
+                                localUri,
+                                skippedToUri: curUri,
+                                at: Date.now(),
+                            };
+                            return false;
+                        }
+                    }
+                    await sleep(40);
                 }
-                if (await waitForTrackUri(localUri, 1200)) {
+                if (getCurrentPlayingUri() === localUri) {
                     return true;
                 }
                 if (!active()) return getCurrentPlayingUri() === localUri;
@@ -70,11 +122,13 @@
                     Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks) ? Spicetify.Queue.nextTracks : null
                 );
                 if (nowHead && nowHead.uri === localUri) {
-                    if (typeof PlayerAPI.skipToNext === "function") {
-                        await PlayerAPI.skipToNext();
-                    } else {
-                        Spicetify.Player.next();
-                    }
+                    await runInternalPlayerCall(async () => {
+                        if (typeof PlayerAPI.skipToNext === "function") {
+                            await PlayerAPI.skipToNext();
+                        } else {
+                            Spicetify.Player.next();
+                        }
+                    });
                     if (await waitForTrackUri(localUri, 600)) {
                         return true;
                     }
@@ -86,13 +140,14 @@
         if (!active()) return getCurrentPlayingUri() === localUri;
         if (!beforeTarget && typeof Spicetify.addToQueue === "function") {
             try {
-                await Spicetify.addToQueue([{ uri: localUri }]);
+                await Spicetify.addToQueue(items);
                 if (!active()) {
                     if (getCurrentPlayingUri() === localUri) return true;
                     await undoStaleInsertion(localUri, existing);
                     return false;
                 }
-                Spicetify.Player.next();
+                activeSwapAttempt = { origUri: origTrackUri, localUri, beforeUri: "", at: Date.now() };
+                await runInternalPlayerCall(() => Spicetify.Player.next());
                 if (await waitForTrackUri(localUri, 1000)) {
                     return true;
                 }
@@ -103,7 +158,10 @@
         if (!active()) return getCurrentPlayingUri() === localUri;
         if (PlayerAPI && typeof PlayerAPI.play === "function") {
             try {
-                await PlayerAPI.play({ uri: "spotify:local-files" }, {}, { skipTo: { uri: localUri } });
+                activeSwapAttempt = { origUri: origTrackUri, localUri, beforeUri: "", at: Date.now() };
+                await runInternalPlayerCall(() =>
+                    PlayerAPI.play({ uri: "spotify:local-files" }, {}, { skipTo: { uri: localUri } })
+                );
                 if (await waitForTrackUri(localUri, 800)) {
                     return true;
                 }
@@ -113,7 +171,8 @@
         // 4. Final fallback: play local URI directly.
         if (!active()) return getCurrentPlayingUri() === localUri;
         if (typeof Spicetify.Player.playUri === "function") {
-            await Spicetify.Player.playUri(localUri);
+            activeSwapAttempt = { origUri: origTrackUri, localUri, beforeUri: "", at: Date.now() };
+            await runInternalPlayerCall(() => Spicetify.Player.playUri(localUri));
             return waitForTrackUri(localUri, 600);
         }
         return false;

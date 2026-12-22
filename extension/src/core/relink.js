@@ -14,13 +14,24 @@
             .trim();
     }
 
-    async function playReplacementTrackUri(replacementUri, valid) {
+    async function playReplacementTrackUri(replacementUri, valid, opts = {}) {
         if (!valid()) return false;
         if (typeof replacementUri !== "string" || !replacementUri.startsWith("spotify:track:")) {
             return false;
         }
         const PlayerAPI = Spicetify.Platform && Spicetify.Platform.PlayerAPI;
         const activeUri = getCurrentPlayingUri();
+        const requeueCurrentUri =
+            opts &&
+            typeof opts.requeueCurrentUri === "string" &&
+            isRealTrackUri(opts.requeueCurrentUri) &&
+            opts.requeueCurrentUri !== replacementUri &&
+            activeUri === opts.requeueCurrentUri
+                ? opts.requeueCurrentUri
+                : "";
+        const items = requeueCurrentUri
+            ? [{ uri: replacementUri }, { uri: requeueCurrentUri }]
+            : [{ uri: replacementUri }];
         const existing = new Set((Spicetify.Queue?.nextTracks || []).map(x => (x.contextTrack || x).uid));
         const beforeTarget = findFirstRealQueueItem(
             Spicetify.Queue && Array.isArray(Spicetify.Queue.nextTracks) ? Spicetify.Queue.nextTracks : null
@@ -34,17 +45,19 @@
             beforeTarget.uri
         ) {
             try {
-                await PlayerAPI.insertIntoQueue([{ uri: replacementUri }], { before: beforeTarget });
+                await PlayerAPI.insertIntoQueue(items, { before: beforeTarget });
                 if (!valid() || getCurrentPlayingUri() !== activeUri) {
                     if (getCurrentPlayingUri() === replacementUri) return true;
                     await undoStaleInsertion(replacementUri, existing);
                     return false;
                 }
-                if (typeof PlayerAPI.skipToNext === "function") {
-                    await PlayerAPI.skipToNext();
-                } else {
-                    Spicetify.Player.next();
-                }
+                await runInternalPlayerCall(async () => {
+                    if (typeof PlayerAPI.skipToNext === "function") {
+                        await PlayerAPI.skipToNext();
+                    } else {
+                        Spicetify.Player.next();
+                    }
+                });
                 if (await waitForTrackUri(replacementUri, 1200)) {
                     if (!Spicetify.Player.isPlaying()) {
                         Spicetify.Player.play();
@@ -55,17 +68,51 @@
         }
 
         if (!valid() || getCurrentPlayingUri() !== activeUri) return getCurrentPlayingUri() === replacementUri;
+        if (activeUri && !beforeTarget && typeof Spicetify.addToQueue === "function") {
+            try {
+                await Spicetify.addToQueue(items);
+                if (!valid() || getCurrentPlayingUri() !== activeUri) {
+                    if (getCurrentPlayingUri() === replacementUri) return true;
+                    await undoStaleInsertion(replacementUri, existing);
+                    return false;
+                }
+                await runInternalPlayerCall(async () => {
+                    if (PlayerAPI && typeof PlayerAPI.skipToNext === "function") {
+                        await PlayerAPI.skipToNext();
+                    } else {
+                        Spicetify.Player.next();
+                    }
+                });
+                if (await waitForTrackUri(replacementUri, 1000)) {
+                    if (!Spicetify.Player.isPlaying()) {
+                        Spicetify.Player.play();
+                    }
+                    return true;
+                }
+            } catch (_) {}
+        }
+
+        if (!valid() || getCurrentPlayingUri() !== activeUri) return getCurrentPlayingUri() === replacementUri;
         try {
-            if (typeof Spicetify.Player.playUri === "function") {
-                await Spicetify.Player.playUri(replacementUri);
-            } else if (PlayerAPI && typeof PlayerAPI.play === "function") {
-                await PlayerAPI.play({ uri: replacementUri }, {});
-            } else {
-                return false;
-            }
+            await runInternalPlayerCall(async () => {
+                if (typeof Spicetify.Player.playUri === "function") {
+                    await Spicetify.Player.playUri(replacementUri);
+                } else if (PlayerAPI && typeof PlayerAPI.play === "function") {
+                    await PlayerAPI.play({ uri: replacementUri }, {});
+                } else {
+                    throw new Error("no play API");
+                }
+            });
             if (await waitForTrackUri(replacementUri, 900)) {
                 if (!Spicetify.Player.isPlaying()) {
                     Spicetify.Player.play();
+                }
+                if (requeueCurrentUri && typeof Spicetify.addToQueue === "function") {
+                    setTimeout(() => {
+                        if (valid()) {
+                            void Spicetify.addToQueue([{ uri: requeueCurrentUri }]).catch(() => {});
+                        }
+                    }, 250);
                 }
                 return true;
             }
@@ -76,7 +123,7 @@
 
     function stripCensorTagsForMatch(title) {
         let cur = stripSuffix(title);
-        const re = /\s*(?:\(|\[|-\s*)(?:clean\s*version|clean|censored\s*version|censored|edited|radio\s*edit|цензур\p{L}*|без\s+мата|приличн\p{L}*\s+верси\p{L}*|(?:0|6|12|16)\+)(?:\)|\]|\s*$)/iu;
+        const re = /\s*(?:\(|\[|-\s*)(?:clean\s*version|clean|censored\s*version|censored|edited|radio\s*edit|цензурн\p{L}*\s+верси\p{L}*|цензур\p{L}*|без\s+мата|приличн\p{L}*\s+верси\p{L}*|(?:0|6|12|16)\+)(?:\)|\]|\s*$)/iu;
         for (let i = 0; i < 4; i++) {
             const next = cur.replace(re, "").trim();
             if (next === cur) break;
@@ -168,6 +215,34 @@
             queries.push(safeQuote(cleanTitle));
         }
 
+        const matchesMaskedTitle = (plain, masked) => {
+            if (!plain || !masked || !masked.includes("*")) return false;
+            const tokenize = (s) =>
+                String(s)
+                    .toLowerCase()
+                    .replace(/ё/g, "е")
+                    .replace(/[^\p{L}\p{N}*]+/gu, " ")
+                    .trim()
+                    .split(/\s+/)
+                    .filter(Boolean);
+            const pTokens = tokenize(plain);
+            const mTokens = tokenize(masked);
+            if (pTokens.length === 0 || pTokens.length !== mTokens.length) return false;
+            for (let i = 0; i < mTokens.length; i++) {
+                const pTok = pTokens[i];
+                const mTok = mTokens[i];
+                if (mTok === pTok) continue;
+                if (!mTok.includes("*")) return false;
+                const literalLen = mTok.replace(/\*/g, "").length;
+                if (literalLen < 1 || pTok.length < literalLen + 1) return false;
+                const reBody = mTok
+                    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+                    .replace(/\*+/g, ".+");
+                if (!new RegExp(`^${reBody}$`, "u").test(pTok)) return false;
+            }
+            return true;
+        };
+
         const scoreTrackList = (items) => {
             let best = null;
             let bestScore = -Infinity;
@@ -179,13 +254,17 @@
                 if (requireExplicit && t.explicit !== true) continue;
 
                 const tTitle = stripSuffix(t.name || "");
-                if (!origHasNonOriginalKeyword && NON_ORIGINAL_TITLE_RE.test(tTitle)) continue;
+                const tCleanTitle = stripCensorTagsForMatch(tTitle);
+                if (!origHasNonOriginalKeyword && NON_ORIGINAL_TITLE_RE.test(tCleanTitle)) continue;
 
-                const normTTitle = normalizeText(tTitle);
-                const normTCore = normalizeText(stripTitleParens(tTitle));
+                const normTTitle = normalizeText(tCleanTitle);
+                const normTCore = normalizeText(stripTitleParens(tCleanTitle));
                 const fullTitleMatch = Boolean(origNormTitle && normTTitle === origNormTitle);
                 const coreTitleMatch = Boolean(origCoreTitle.length >= 2 && normTCore === origCoreTitle);
-                if (!fullTitleMatch && !coreTitleMatch) continue;
+                const maskedTitleMatch =
+                    !requireExplicit &&
+                    (matchesMaskedTitle(cleanTitle, tCleanTitle) || matchesMaskedTitle(tCleanTitle, cleanTitle));
+                if (!fullTitleMatch && !coreTitleMatch && !maskedTitleMatch) continue;
 
                 const tArtists = Array.isArray(t.artists)
                     ? t.artists.map((a) => a && a.name).filter(Boolean)
@@ -242,6 +321,7 @@
                         title: tTitle,
                         artist: tArtists.join(", "),
                         durationMs: tDurationMs,
+                        explicit: t.explicit === true,
                     };
                 }
             }
