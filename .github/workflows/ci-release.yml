@@ -83,6 +83,17 @@ jobs:
           }
           Expand-Archive -LiteralPath $spZip -DestinationPath (Join-Path $vendorDir "spicetify") -Force
 
+          $spPatchFile = (Resolve-Path -LiteralPath "installer/spicetify-ru.patch").Path
+          Push-Location (Join-Path $vendorDir "spicetify")
+          try {
+            git -c core.autocrlf=false apply --check $spPatchFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -c core.autocrlf=false apply --whitespace=nowarn $spPatchFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
           $l4Zip = Join-Path $tmpRoot "404Lyrics.zip"
           $l4Extract = Join-Path $tmpRoot "404Lyrics-extract"
           $l4Url = "https://github.com/Chrisss666/404Lyrics/archive/$($env:LYRICS404_COMMIT).zip"

@@ -220,18 +220,226 @@
     }
   }
 
-  async function fetchRecentTracks() {
+  async function fetchFollowedArtistUris() {
+    const out = [];
+    const seen = new Set();
+    const pushArtist = (item) => {
+      const uri = (item && (item.uri || item.artist?.uri)) || "";
+      if (typeof uri === "string" && uri.startsWith("spotify:artist:") && !seen.has(uri)) {
+        seen.add(uri);
+        out.push(uri);
+      }
+    };
+    const [libRes, followRes] = await Promise.all([
+      (async () => {
+        try {
+          const fn = Spicetify?.Platform?.LibraryAPI?.getArtists;
+          if (typeof fn !== "function") return null;
+          return await withTimeout(
+            Spicetify.Platform.LibraryAPI.getArtists({ offset: 0, limit: 20 }),
+            4500,
+            null
+          );
+        } catch (_) {
+          return null;
+        }
+      })(),
+      (async () => {
+        try {
+          if (typeof Spicetify?.CosmosAsync?.get !== "function") return null;
+          return await withTimeout(
+            Spicetify.CosmosAsync.get("https://api.spotify.com/v1/me/following?type=artist&limit=20"),
+            4500,
+            null
+          );
+        } catch (_) {
+          return null;
+        }
+      })(),
+    ]);
+    for (const res of [libRes, followRes]) {
+      if (!res) continue;
+      const items = Array.isArray(res) ? res : res?.items || res?.artists?.items || [];
+      for (const item of items) {
+        pushArtist(item);
+        if (out.length >= 8) return out;
+      }
+    }
+    return out;
+  }
+
+  async function fetchArtistTopTracks(artistUris) {
+    if (!Array.isArray(artistUris) || artistUris.length === 0) return [];
+    if (typeof Spicetify?.CosmosAsync?.get !== "function") return [];
     try {
-      const api = Spicetify.Platform.RecentlyPlayedAPI;
-      if (!api || typeof api.getRecentlyPlayed !== "function") return [];
-      const res = await withTimeout(api.getRecentlyPlayed({ limit: 30 }), 5500, null);
-      const items = Array.isArray(res) ? res : res?.items || [];
-      return items
-        .map((item) => normalizeCandidate(item, "recent", "mix", "recent"))
-        .filter(Boolean);
+      const lists = await Promise.all(
+        artistUris.slice(0, 4).map(async (artistUri) => {
+          if (typeof artistUri !== "string" || !artistUri.startsWith("spotify:artist:")) return [];
+          const id = artistUri.split(":")[2];
+          if (!id) return [];
+          const res = await withTimeout(
+            Spicetify.CosmosAsync.get(
+              `https://api.spotify.com/v1/artists/${encodeURIComponent(id)}/top-tracks?market=from_token`
+            ),
+            4500,
+            null
+          );
+          const tracks = Array.isArray(res?.tracks) ? res.tracks : [];
+          return tracks
+            .map((t) => normalizeCandidate(t, "discovery", "related", artistUri))
+            .filter(Boolean);
+        })
+      );
+      const merged = new Map();
+      for (const list of lists) {
+        for (const t of list) {
+          if (!merged.has(t.uri)) merged.set(t.uri, t);
+        }
+      }
+      return Array.from(merged.values());
     } catch (_) {
       return [];
     }
+  }
+
+  async function searchSpotifyWaveTracks(queries, channel = "mix", seedCluster = "cold_start", limit = 20) {
+    if (!Array.isArray(queries) || queries.length === 0) return [];
+    if (typeof Spicetify?.CosmosAsync?.get !== "function") return [];
+    try {
+      const lists = await Promise.all(
+        queries.slice(0, 3).map(async (q) => {
+          const query = String(q || "").trim();
+          if (!query) return [];
+          const url = `https://api.spotify.com/v1/search?type=track&limit=${limit}&market=from_token&q=${encodeURIComponent(query)}`;
+          const res = await withTimeout(Spicetify.CosmosAsync.get(url), 4500, null);
+          const items = Array.isArray(res?.tracks?.items) ? res.tracks.items : [];
+          return items
+            .map((item) => normalizeCandidate(item, "discovery", channel, seedCluster))
+            .filter(Boolean);
+        })
+      );
+      const merged = new Map();
+      for (const list of lists) {
+        for (const t of list) {
+          if (!merged.has(t.uri)) merged.set(t.uri, t);
+        }
+      }
+      return Array.from(merged.values());
+    } catch (_) {
+      return [];
+    }
+  }
+
+  async function fetchRecentTracks() {
+    const [platformRes, apiRes] = await Promise.all([
+      (async () => {
+        try {
+          const api = Spicetify?.Platform?.RecentlyPlayedAPI;
+          if (!api || typeof api.getRecentlyPlayed !== "function") return null;
+          return await withTimeout(api.getRecentlyPlayed({ limit: 30 }), 5500, null);
+        } catch (_) {
+          return null;
+        }
+      })(),
+      (async () => {
+        try {
+          if (typeof Spicetify?.CosmosAsync?.get !== "function") return null;
+          return await withTimeout(
+            Spicetify.CosmosAsync.get("https://api.spotify.com/v1/me/player/recently-played?limit=30"),
+            5500,
+            null
+          );
+        } catch (_) {
+          return null;
+        }
+      })(),
+    ]);
+    const merged = new Map();
+    for (const res of [platformRes, apiRes]) {
+      if (!res) continue;
+      const items = Array.isArray(res) ? res : res?.items || [];
+      for (const item of items) {
+        const track = normalizeCandidate(item, "recent", "mix", "recent");
+        if (track && !merged.has(track.uri)) merged.set(track.uri, track);
+      }
+    }
+    return Array.from(merged.values());
+  }
+
+  async function fetchWaveTasteFallbackTracks() {
+    const merged = new Map();
+    const ingestAll = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const t of list) {
+        if (t && !merged.has(t.uri)) merged.set(t.uri, t);
+      }
+    };
+
+    const dislikedArtists = waveState.disliked_artists || {};
+    const likedEntries = Object.entries(waveState.liked_artists || {})
+      .filter(([name, weight]) => name && Number(weight) > 0 && Number(dislikedArtists[name] || 0) < 1)
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .slice(0, 12);
+    for (let i = likedEntries.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [likedEntries[i], likedEntries[j]] = [likedEntries[j], likedEntries[i]];
+    }
+    const artistQueries = likedEntries.slice(0, 3).map(([name]) => name);
+
+    const dislikedUris = new Set(waveState.disliked_uris || []);
+    const recentSeedUris = (Array.isArray(waveState.recent_uris) ? waveState.recent_uris : [])
+      .filter((u) => typeof u === "string" && u.startsWith("spotify:track:") && !dislikedUris.has(u))
+      .slice(-4)
+      .reverse()
+      .slice(0, 2);
+
+    const [byArtists, byRecent] = await Promise.all([
+      artistQueries.length > 0 ? searchSpotifyWaveTracks(artistQueries, "mix", "taste_fallback", 12) : [],
+      recentSeedUris.length > 0
+        ? Promise.all(recentSeedUris.map((uri) => fetchSeedMixTracks(uri, "mix", uri)))
+        : [],
+    ]);
+    ingestAll(byArtists);
+    for (const list of byRecent) ingestAll(list);
+
+    if (merged.size < 12) {
+      const currentArtist = extractPrimaryArtist(seedTrack?.artist || getCurrentPlayerTrack()?.artist || "");
+      if (currentArtist) {
+        ingestAll(await searchSpotifyWaveTracks([currentArtist], "mix", "taste_fallback", 12));
+      }
+    }
+    return Array.from(merged.values());
+  }
+
+  async function fetchColdStartTracks() {
+    const lang = waveState.language || "all";
+    const mood = waveState.mood || "balanced";
+    const queryMap = {
+      ru: {
+        energetic: ["русский рэп драйв", "русский поп хиты"],
+        calm: ["спокойная русская музыка", "русский инди"],
+        sad: ["грустные русские песни", "лирика рэп"],
+        cheerful: ["веселые русские хиты", "танцевальная музыка"],
+        balanced: ["русские хиты", "русский рэп"],
+      },
+      intl: {
+        energetic: ["workout hits", "electronic dance"],
+        calm: ["chill lofi", "acoustic indie"],
+        sad: ["sad indie", "melancholy pop"],
+        cheerful: ["feel good pop", "summer hits"],
+        balanced: ["top hits", "pop hits"],
+      },
+      all: {
+        energetic: ["workout hits", "русский рэп"],
+        calm: ["chill lofi", "спокойная музыка"],
+        sad: ["sad indie", "грустные песни"],
+        cheerful: ["feel good pop", "русские хиты"],
+        balanced: ["top hits", "русские хиты"],
+      },
+    };
+    const byLang = queryMap[lang] || queryMap.all;
+    const queries = byLang[mood] || byLang.balanced;
+    return searchSpotifyWaveTracks(queries, "mix", "cold_start", 20);
   }
 
   function pickDiverseSeeds(libraryTracks, topTracks, playlistTracks) {

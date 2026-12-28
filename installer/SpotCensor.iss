@@ -80,6 +80,8 @@ Source: "apply-patch.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "components.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "remove-patch.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "{#SpotBundle}\spicetify\*"; DestDir: "{localappdata}\spicetify"; Flags: recursesubdirs createallsubdirs onlyifdoesntexist uninsneveruninstall
+Source: "{#SpotBundle}\spicetify\jsHelper\expFeatures.js"; DestDir: "{localappdata}\spicetify\jsHelper"; Flags: ignoreversion uninsneveruninstall
+Source: "{#SpotBundle}\spicetify\jsHelper\homeConfig.js"; DestDir: "{localappdata}\spicetify\jsHelper"; Flags: ignoreversion uninsneveruninstall
 Source: "{#SpotBundle}\404Lyrics\*"; DestDir: "{app}\optional\404Lyrics"; Flags: recursesubdirs createallsubdirs ignoreversion; Components: lyrics404
 
 [Icons]

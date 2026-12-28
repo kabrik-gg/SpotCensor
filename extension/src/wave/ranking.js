@@ -218,6 +218,40 @@
     if (merged.size < 20) {
       const recent = await fetchRecentTracks();
       for (const track of recent) ingest(track);
+      if (seeds.length === 0 && recent.length > 0) {
+        const recentSeeds = recent.slice(0, 2).map((t) => t.uri).filter(Boolean);
+        const recentMixes = await Promise.all(
+          recentSeeds.map((uri) => fetchSeedMixTracks(uri, "mix", uri))
+        );
+        for (const list of recentMixes) {
+          for (const track of list) ingest(track);
+        }
+      }
+    }
+
+    if (merged.size < 20) {
+      const followedArtists = await fetchFollowedArtistUris();
+      const newArtists = followedArtists.filter((u) => !seenArtist.has(u)).slice(0, 3);
+      if (newArtists.length > 0) {
+        const [followedMixes, followedTop] = await Promise.all([
+          Promise.all(newArtists.map((u) => fetchSeedMixTracks(u, "mix", u))),
+          fetchArtistTopTracks(newArtists),
+        ]);
+        for (const list of followedMixes) {
+          for (const track of list) ingest(track);
+        }
+        for (const track of followedTop) ingest(track);
+      }
+    }
+
+    if (merged.size < 20) {
+      const tasteTracks = await fetchWaveTasteFallbackTracks();
+      for (const track of tasteTracks) ingest(track);
+    }
+
+    if (merged.size < 20) {
+      const coldTracks = await fetchColdStartTracks();
+      for (const track of coldTracks) ingest(track);
     }
 
     candidatePool = Array.from(merged.values());

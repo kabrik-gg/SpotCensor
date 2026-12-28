@@ -84,13 +84,12 @@ try {
     }
 
     if ($EnableLyricsPlus) { Enable-SpotComponent custom_apps lyrics-plus }
-    if ($Enable404Lyrics) {
-        $dest = Join-Path $env:APPDATA 'spicetify\CustomApps\404Lyrics'
-        if (!(Test-Path -LiteralPath $dest)) {
-            New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
-            Copy-Item -LiteralPath (Join-Path $AppDir 'optional\404Lyrics') -Destination $dest -Recurse -ErrorAction Stop
-        }
-        Enable-SpotComponent custom_apps 404Lyrics
+    $l404Src = Join-Path $AppDir 'optional\404Lyrics'
+    $l404Dest = Join-Path $env:APPDATA 'spicetify\CustomApps\404Lyrics'
+    if ($Enable404Lyrics -or ((Test-Path -LiteralPath $l404Src) -and (Test-Path -LiteralPath $l404Dest))) {
+        New-Item -ItemType Directory -Force -Path $l404Dest | Out-Null
+        Copy-Item -Path (Join-Path $l404Src '*') -Destination $l404Dest -Recurse -Force -ErrorAction Stop
+        if ($Enable404Lyrics) { Enable-SpotComponent custom_apps 404Lyrics }
     }
 
     $SpicetifyBackupDir = Join-Path $env:APPDATA "spicetify\Backup"

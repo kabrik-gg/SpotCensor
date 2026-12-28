@@ -1,9 +1,34 @@
-# SpotCensor compatibility patch for Chrisss666/404Lyrics v2.5 (e363d32bdbbb6dd8c6e9abdaa6c6d1d15f2f4d9a).
-# Modified date: 2026-12-12 (GPL-3.0 section 5a notice included in each modified file).
-# Purpose: support spotify:local: replaced tracks via window.__spotcensorGetOriginalTrackId and strip trailing " (*)".
+# SpotCensor compatibility and Russian UI patch for Chrisss666/404Lyrics v2.5 (e363d32bdbbb6dd8c6e9abdaa6c6d1d15f2f4d9a).
+# Modified date: 2026-12-28 (GPL-3.0 section 5a notice included in each modified file).
+# Purpose: support spotify:local: replaced tracks, strip trailing " (*)", keep mini lyrics inside visible right sidebar, and translate UI to Russian.
 
+diff --git a/extension.js b/extension.js
+index 18f538a..0362704 100644
+--- a/extension.js
++++ b/extension.js
+@@ -1,3 +1,4 @@
++/* Modified for SpotCensor (2026-12-28): Russian UI translation. */
+ /* 404Lyrics - Spotify integration shim.
+  *
+  * Registered as `subfiles_extension`, so it runs on every Spotify start,
+@@ -71,13 +72,13 @@
+ 	// be turned off without editing storage by hand.
+ 	if (Spicetify.Menu) {
+ 		const item = new Spicetify.Menu.Item(
+-			"404Lyrics replaces native lyrics",
++			"404Lyrics вместо стандартного текста",
+ 			localStorage.getItem(SETTING_HIJACK) !== "false",
+ 			(self) => {
+ 				const next = !self.isEnabled;
+ 				localStorage.setItem(SETTING_HIJACK, String(next));
+ 				self.setState(next);
+-				Spicetify.showNotification(next ? "Spotify's Lyrics button now opens 404Lyrics" : "Spotify's Lyrics button restored");
++				Spicetify.showNotification(next ? "Кнопка текста в Spotify теперь открывает 404Lyrics" : "Восстановлена стандартная кнопка текста Spotify");
+ 			},
+ 			"lyrics"
+ 		);
 diff --git a/index.js b/index.js
-index b3f0adb..8c425d5 100644
+index b3f0adb..3504cdc 100644
 --- a/index.js
 +++ b/index.js
 @@ -1,3 +1,4 @@
@@ -65,8 +90,45 @@ index b3f0adb..8c425d5 100644
  		const token = ++this.token;
  		if (this.lyricsAbort) this.lyricsAbort.abort();
  		this.lyricsAbort = new AbortController();
+@@ -824,20 +828,20 @@ class LyricsApp extends react.Component {
+ 		const t = this.state.translations;
+ 		const s = this.state.settings;
+ 		const prov = { google: "Google", "google-dict": "Google", mymemory: "MyMemory" }[this.state.translationProvider] || "";
+-		if (!s["translate-enabled"]) return { text: "Off", tone: "muted" };
++		if (!s["translate-enabled"]) return { text: "Выкл", tone: "muted" };
+ 		switch (t.status) {
+ 			case "loading":
+-				return { text: (prov ? "via " + prov + " · " : "") + "translating…", tone: "busy" };
++				return { text: (prov ? "через " + prov + " · " : "") + "перевод…", tone: "busy" };
+ 			case "done":
+-				return { text: prov ? "via " + prov : "ready", tone: "ok" };
++				return { text: prov ? "через " + prov : "готово", tone: "ok" };
+ 			case "partial":
+-				return { text: (prov ? "via " + prov + " · " : "") + "some lines missing", tone: "warn" };
++				return { text: (prov ? "через " + prov + " · " : "") + "часть строк не переведена", tone: "warn" };
+ 			case "unavailable":
+-				return { text: "unavailable — try again shortly", tone: "warn" };
++				return { text: "недоступно — попробуйте чуть позже", tone: "warn" };
+ 			case "source-matches":
+-				return { text: "already in " + LXSettings.languageLabel(s["translate-lang"]), tone: "muted" };
++				return { text: "уже на языке: " + LXSettings.languageLabel(s["translate-lang"]), tone: "muted" };
+ 			default:
+-				return { text: "ready", tone: "muted" };
++				return { text: "готово", tone: "muted" };
+ 		}
+ 	}
+ 
+@@ -861,7 +865,7 @@ class LyricsApp extends react.Component {
+ 		}
+ 
+ 		const detail =
+-			phase === "unsupported" && this.state.info ? `“${this.state.info.title}” doesn’t carry lyric data.` : null;
++			phase === "unsupported" && this.state.info ? `«${this.state.info.title}» не поддерживает тексты.` : null;
+ 		return LXUi.stateScreen(phase === "loading" ? "loading" : phase, detail);
+ 	}
+ 
 diff --git a/sidebar-lyrics.js b/sidebar-lyrics.js
-index 8a1ca5a..43bbb93 100644
+index 8a1ca5a..c6837d4 100644
 --- a/sidebar-lyrics.js
 +++ b/sidebar-lyrics.js
 @@ -1,3 +1,4 @@
@@ -107,6 +169,51 @@ index 8a1ca5a..43bbb93 100644
  			artist: (item.artists && item.artists[0] && item.artists[0].name) || md.artist_name || "",
  			album: (item.album && item.album.name) || md.album_title || "",
  			durationMs: (item.duration && item.duration.milliseconds) || Number(md.duration) || 0,
+@@ -305,20 +316,26 @@
+ 	}
+ 
+ 	// The element after which the box goes: the title/artist block of the
+-	// Now Playing view. Several selectors, since Spotify renames classes.
++	// Now Playing view. Restricted to a visible right sidebar so it never
++	// attaches to cinema/video views or the Wave sidebar.
+ 	function findAnchor() {
+-		const info = document.querySelector(".main-nowPlayingView-contextItemInfo");
+-		if (info) return info;
+-		const title = document.querySelector('[data-testid="context-item-info-title"], [data-testid="context-item-link"]');
+-		if (!title || !title.closest('.Root__right-sidebar, #Desktop_PanelContainer_Id, aside, [class*="nowPlayingView"]')) return null;
+-		const artist = document.querySelector('[data-testid="context-item-info-artist"], [data-testid="context-item-info-subtitles"]');
++		const sidebar = document.querySelector(".Root__right-sidebar");
++		if (!sidebar || sidebar.closest('[data-right-sidebar-hidden="true"]')) return null;
++		const rect = sidebar.getBoundingClientRect ? sidebar.getBoundingClientRect() : null;
++		if (rect && rect.width < 120) return null;
++		const info = sidebar.querySelector(".main-nowPlayingView-contextItemInfo");
++		if (info && !info.closest(".Root__cinema-view, #spotcensor-wave-hero")) return info;
++		const title = sidebar.querySelector('[data-testid="context-item-info-title"], [data-testid="context-item-link"]');
++		if (!title || title.closest(".Root__cinema-view, #spotcensor-wave-hero")) return null;
++		const artist = sidebar.querySelector('[data-testid="context-item-info-artist"], [data-testid="context-item-info-subtitles"]');
+ 		let el = title;
+ 		if (artist) {
+-			while (el.parentElement && !el.contains(artist)) el = el.parentElement;
+-		} else if (el.parentElement) {
++			while (el.parentElement && el.parentElement !== sidebar && !el.contains(artist)) el = el.parentElement;
++			if (!el.contains(artist)) el = title.parentElement || title;
++		} else if (el.parentElement && el.parentElement !== sidebar) {
+ 			el = el.parentElement;
+ 		}
+-		return el;
++		return el && el !== sidebar ? el : null;
+ 	}
+ 
+ 	function removeBox() {
+@@ -334,7 +351,7 @@
+ 	function ensureBox() {
+ 		const anchor = findAnchor();
+ 		if (!anchor || !anchor.parentNode) {
+-			if (box && !box.isConnected) removeBox();
++			if (box) removeBox();
+ 			return false;
+ 		}
+ 		if (box && box.isConnected && box.previousElementSibling === anchor) return true;
 diff --git a/src/player.js b/src/player.js
 index 3255102..50428b3 100644
 --- a/src/player.js
@@ -168,3 +275,401 @@ index 87c01b0..86f581e 100644
  
  		const chain = [];
  		if (opts && opts.karaoke) chain.push(neteaseKaraoke);
+diff --git a/src/settings.js b/src/settings.js
+index 10e815e..f7d0eac 100644
+--- a/src/settings.js
++++ b/src/settings.js
+@@ -1,3 +1,4 @@
++/* Modified for SpotCensor (2026-12-28): Russian UI translation. */
+ /* 404Lyrics - preferences.
+  *
+  * Every user-facing toggle lives here behind namespaced localStorage keys
+@@ -12,50 +13,50 @@ const LXSettings = (() => {
+ 	// lyric translation, plus whatever the client locale resolves to. Kept as
+ 	// [code, label] so the label survives even when Intl.DisplayNames does not.
+ 	const LANGUAGES = [
+-		["en", "English"],
+-		["es", "Spanish"],
+-		["pt", "Portuguese"],
+-		["fr", "French"],
+-		["de", "German"],
+-		["it", "Italian"],
+-		["nl", "Dutch"],
+-		["pl", "Polish"],
+-		["ru", "Russian"],
+-		["uk", "Ukrainian"],
+-		["tr", "Turkish"],
+-		["ar", "Arabic"],
+-		["hi", "Hindi"],
+-		["id", "Indonesian"],
+-		["vi", "Vietnamese"],
+-		["th", "Thai"],
+-		["ja", "Japanese"],
+-		["ko", "Korean"],
+-		["zh", "Chinese"],
+-		["sv", "Swedish"],
+-		["fi", "Finnish"],
+-		["el", "Greek"],
++		["en", "Английский"],
++		["es", "Испанский"],
++		["pt", "Португальский"],
++		["fr", "Французский"],
++		["de", "Немецкий"],
++		["it", "Итальянский"],
++		["nl", "Нидерландский"],
++		["pl", "Польский"],
++		["ru", "Русский"],
++		["uk", "Украинский"],
++		["tr", "Турецкий"],
++		["ar", "Арабский"],
++		["hi", "Хинди"],
++		["id", "Индонезийский"],
++		["vi", "Вьетнамский"],
++		["th", "Тайский"],
++		["ja", "Японский"],
++		["ko", "Корейский"],
++		["zh", "Китайский"],
++		["sv", "Шведский"],
++		["fi", "Финский"],
++		["el", "Греческий"],
+ 	];
+ 
+ 	// Background style + animation-intensity option lists, shared with the UI.
+ 	const BG_STYLES = [
+-		["artwork", "Artwork blur"],
+-		["gradient", "Dynamic gradient"],
+-		["solid", "Solid"],
++		["artwork", "Размытие обложки"],
++		["gradient", "Динамический градиент"],
++		["solid", "Однотонный"],
+ 	];
+ 	const ANIM_LEVELS = [
+-		["off", "Off"],
+-		["low", "Low"],
+-		["normal", "Normal"],
+-		["high", "High"],
++		["off", "Выкл"],
++		["low", "Низкая"],
++		["normal", "Обычная"],
++		["high", "Высокая"],
+ 	];
+ 	// Drift speed / amplitude multiplier per level. 0 = decorative motion off.
+ 	const ANIM_MULT = { off: 0, low: 0.5, normal: 1, high: 1.7 };
+ 
+ 	// Fullscreen visualizer reactivity (ring excursion / glow), not an on-off.
+ 	const VIZ_LEVELS = [
+-		["low", "Subtle"],
+-		["normal", "Normal"],
+-		["high", "Intense"],
++		["low", "Слабая"],
++		["normal", "Обычная"],
++		["high", "Сильная"],
+ 	];
+ 	const VIZ_MULT = { low: 0.65, normal: 1, high: 1.4 };
+ 
+@@ -63,8 +64,8 @@ const LXSettings = (() => {
+ 	// grid, or the 40-120 Hz energy of a live audio input (loopback device),
+ 	// falling back to analysis-based onsets when no input can be opened.
+ 	const VIZ_PULSE_MODES = [
+-		["beat", "Song beat"],
+-		["bass", "Bass hits (live audio)"],
++		["beat", "Ритм трека"],
++		["bass", "Удары баса (живой звук)"],
+ 	];
+ 
+ 	const DEFAULTS = {
+@@ -174,7 +175,7 @@ const LXSettings = (() => {
+ 		const known = LANGUAGES.find(([c]) => c === code);
+ 		if (known) return known[1];
+ 		try {
+-			const dn = new Intl.DisplayNames([code, "en"], { type: "language" });
++			const dn = new Intl.DisplayNames(["ru", code, "en"], { type: "language" });
+ 			return dn.of(code) || code;
+ 		} catch (e) {
+ 			return code;
+diff --git a/src/sharecard.js b/src/sharecard.js
+index c51bcbb..b615882 100644
+--- a/src/sharecard.js
++++ b/src/sharecard.js
+@@ -1,3 +1,4 @@
++/* Modified for SpotCensor (2026-12-28): Russian UI translation. */
+ /* 404Lyrics - shareable lyric cards.
+  *
+  * Pick a few lines, get a designed image (artwork-blurred backdrop, palette
+@@ -12,9 +13,9 @@
+  */
+ const LXShareCard = (() => {
+ 	const ASPECTS = {
+-		square: { label: "Square", w: 1080, h: 1080 },
+-		story: { label: "Story", w: 1080, h: 1920 },
+-		wide: { label: "Wide", w: 1600, h: 900 },
++		square: { label: "Квадрат", w: 1080, h: 1080 },
++		story: { label: "История", w: 1080, h: 1920 },
++		wide: { label: "Широкий", w: 1600, h: 900 },
+ 	};
+ 	const MAX_LINES = 8;
+ 
+@@ -291,7 +292,7 @@ const LXShareCard = (() => {
+ 
+ 		const toggle = (i) => {
+ 			if (sel.includes(i)) setSel(sel.filter((x) => x !== i));
+-			else if (sel.length >= MAX_LINES) setNote(`Up to ${MAX_LINES} lines per card`);
++			else if (sel.length >= MAX_LINES) setNote(`Максимум ${MAX_LINES} строк на карточке`);
+ 			else {
+ 				setSel(sel.concat(i).sort((a, b) => a - b));
+ 				setNote("");
+@@ -299,15 +300,15 @@ const LXShareCard = (() => {
+ 		};
+ 
+ 		const withBlob = (fn) =>
+-			toBlob(build()).then((blob) => (blob ? fn(blob) : setNote("Couldn’t render the image")));
++			toBlob(build()).then((blob) => (blob ? fn(blob) : setNote("Не удалось создать изображение")));
+ 
+ 		const copy = () =>
+ 			withBlob((blob) => {
+-				if (!navigator.clipboard || typeof ClipboardItem === "undefined") return setNote("Copy isn’t supported here — use Save");
++				if (!navigator.clipboard || typeof ClipboardItem === "undefined") return setNote("Копирование не поддерживается — нажмите «Сохранить PNG»");
+ 				return navigator.clipboard
+ 					.write([new ClipboardItem({ "image/png": blob })])
+-					.then(() => setNote("Copied to clipboard"))
+-					.catch(() => setNote("Copy was blocked — use Save instead"));
++					.then(() => setNote("Скопировано в буфер обмена"))
++					.catch(() => setNote("Копирование заблокировано — используйте «Сохранить PNG»"));
+ 			});
+ 
+ 		const save = () =>
+@@ -320,7 +321,7 @@ const LXShareCard = (() => {
+ 				a.click();
+ 				a.remove();
+ 				setTimeout(() => URL.revokeObjectURL(url), 4000);
+-				setNote("Saved as " + a.download);
++				setNote("Сохранено: " + a.download);
+ 			});
+ 
+ 		const a = ASPECTS[aspect];
+@@ -331,7 +332,7 @@ const LXShareCard = (() => {
+ 				className: "lx-share",
+ 				role: "dialog",
+ 				"aria-modal": "true",
+-				"aria-label": "Share a lyric card",
++				"aria-label": "Поделиться карточкой текста",
+ 				tabIndex: -1,
+ 				ref: rootRef,
+ 				onMouseDown: (e) => {
+@@ -354,13 +355,13 @@ const LXShareCard = (() => {
+ 					h(
+ 						"div",
+ 						{ className: "lx-share__head" },
+-						h("p", { className: "lx-share__title" }, "Share a lyric card"),
+-						h("button", { type: "button", className: "lx-share__close", onClick: onClose, "aria-label": "Close" }, "×")
++						h("p", { className: "lx-share__title" }, "Поделиться карточкой текста"),
++						h("button", { type: "button", className: "lx-share__close", onClick: onClose, "aria-label": "Закрыть" }, "×")
+ 					),
+-					h("p", { className: "lx-share__hint" }, `Pick up to ${MAX_LINES} lines · ${sel.length} selected`),
++					h("p", { className: "lx-share__hint" }, `Выберите до ${MAX_LINES} строк · выбрано: ${sel.length}`),
+ 					h(
+ 						"div",
+-						{ className: "lx-share__list", role: "group", "aria-label": "Lyric lines" },
++						{ className: "lx-share__list", role: "group", "aria-label": "Строки текста" },
+ 						items.map((it) =>
+ 							h(
+ 								"button",
+@@ -381,7 +382,7 @@ const LXShareCard = (() => {
+ 						{ className: "lx-share__opts" },
+ 						h(
+ 							"div",
+-							{ className: "lx-share__segs", role: "group", "aria-label": "Format" },
++							{ className: "lx-share__segs", role: "group", "aria-label": "Формат" },
+ 							Object.keys(ASPECTS).map((k) =>
+ 								h(
+ 									"button",
+@@ -395,15 +396,15 @@ const LXShareCard = (() => {
+ 									"button",
+ 									{ type: "button", className: "lx-share__tog" + (withTr ? " is-on" : ""), role: "switch", "aria-checked": withTr, onClick: () => setWithTr(!withTr) },
+ 									h("span", { className: "lx-share__tick", "aria-hidden": "true" }),
+-									"Include translation"
++									"Добавить перевод"
+ 								)
+ 							: null
+ 					),
+ 					h(
+ 						"div",
+ 						{ className: "lx-share__actions" },
+-						h("button", { type: "button", className: "lx-share__btn lx-share__btn--primary", disabled: !sel.length, onClick: copy }, "Copy image"),
+-						h("button", { type: "button", className: "lx-share__btn", disabled: !sel.length, onClick: save }, "Save PNG")
++						h("button", { type: "button", className: "lx-share__btn lx-share__btn--primary", disabled: !sel.length, onClick: copy }, "Копировать"),
++						h("button", { type: "button", className: "lx-share__btn", disabled: !sel.length, onClick: save }, "Сохранить PNG")
+ 					),
+ 					h("p", { className: "lx-share__note", role: "status", "aria-live": "polite" }, note)
+ 				)
+diff --git a/src/ui.js b/src/ui.js
+index fee78a4..fde891c 100644
+--- a/src/ui.js
++++ b/src/ui.js
+@@ -1,3 +1,4 @@
++/* Modified for SpotCensor (2026-12-28): Russian UI translation. */
+ /* 404Lyrics - view builders.
+  *
+  * No JSX (Spicetify custom apps cannot use it), so elements are built with a
+@@ -49,7 +50,7 @@ const LXUi = (() => {
+ 
+ 	/* ------------------------------------------------------------- controls  */
+ 
+-	const SYNC_LABEL = { richsync: "Word-synced", synced: "Line-synced", unsynced: "Unsynced", instrumental: "Instrumental" };
++	const SYNC_LABEL = { richsync: "По словам", synced: "По строкам", unsynced: "Без таймкодов", instrumental: "Инструментал" };
+ 
+ 	function switchRow(label, checked, onToggle, hint) {
+ 		return h(
+@@ -108,10 +109,10 @@ const LXUi = (() => {
+ 	function bassStatus(v) {
+ 		const name = v.label ? "\u201c" + v.label + "\u201d" : "";
+ 		const map = {
+-			starting: ["busy", "Opening audio input\u2026"],
+-			listening: ["ok", "Hearing bass from " + name],
+-			quiet: ["muted", name + ": no bass right now. If music is playing and this stays, the input isn\u2019t carrying Spotify\u2019s audio \u2013 pick a loopback input."],
+-			denied: ["warn", "No audio input available \u2013 using song analysis. Allow microphone access or pick an input."],
++			starting: ["busy", "Подключение аудиовхода…"],
++			listening: ["ok", "Бас идёт с " + name],
++			quiet: ["muted", name + ": сейчас нет баса. Если музыка играет, этот вход не получает звук Spotify — выберите loopback-вход."],
++			denied: ["warn", "Нет доступного аудиовхода — используется анализ трека. Разрешите доступ к микрофону или выберите вход."],
+ 		};
+ 		const m = map[v.state];
+ 		if (!m) return null;
+@@ -132,11 +133,11 @@ const LXUi = (() => {
+ 
+ 		return h(
+ 			"div",
+-			{ className: "lx-pop", role: "group", "aria-label": "404Lyrics settings" },
++			{ className: "lx-pop", role: "group", "aria-label": "Настройки 404Lyrics" },
+ 
+-			h("p", { className: "lx-pop__title" }, "Translation"),
+-			switchRow("Enable translation", s["translate-enabled"], (v) => p.onSetting("translate-enabled", v)),
+-			selectRow("Language", s["translate-lang"], LXSettings.LANGUAGES, p.onLang),
++			h("p", { className: "lx-pop__title" }, "Перевод"),
++			switchRow("Включить перевод", s["translate-enabled"], (v) => p.onSetting("translate-enabled", v)),
++			selectRow("Язык", s["translate-lang"], LXSettings.LANGUAGES, p.onLang),
+ 			s["translate-enabled"]
+ 				? h(
+ 						"p",
+@@ -146,43 +147,43 @@ const LXUi = (() => {
+ 					)
+ 				: null,
+ 			s["translate-enabled"] && d.detected
+-				? h("p", { className: "lx-pop__meta" }, "Detected source: " + LXSettings.languageLabel(d.detected))
++				? h("p", { className: "lx-pop__meta" }, "Исходный язык: " + LXSettings.languageLabel(d.detected))
+ 				: null,
+ 			h(
+ 				"button",
+ 				{ type: "button", className: "lx-pop__action", onClick: p.onClearCache },
+-				"Clear translation cache" + (d.cacheCount ? " (" + d.cacheCount + ")" : "")
++				"Очистить кэш переводов" + (d.cacheCount ? " (" + d.cacheCount + ")" : "")
+ 			),
+ 
+ 			h("div", { className: "lx-pop__divider" }),
+-			h("p", { className: "lx-pop__title" }, "Karaoke"),
++			h("p", { className: "lx-pop__title" }, "Караоке"),
+ 			switchRow(
+-				"Word-by-word when available",
++				"По словам, если доступно",
+ 				s.karaoke,
+ 				(v) => p.onSetting("karaoke", v),
+-				d.wordSyncPossible ? "Active for this track" : "Uses Netease word timing"
++				d.wordSyncPossible ? "Активно для этого трека" : "Использует таймкоды Netease"
+ 			),
+-			switchRow("Focus Mode", s["focus-mode"], (v) => p.onSetting("focus-mode", v), "Minimal, immersive"),
+-			switchRow("Sidebar lyrics box", s["sidebar-lyrics"], (v) => p.onSetting("sidebar-lyrics", v), "Current + next lines under the cover"),
++			switchRow("Режим фокуса", s["focus-mode"], (v) => p.onSetting("focus-mode", v), "Минимализм и фокус на строке"),
++			switchRow("Текст в боковой панели", s["sidebar-lyrics"], (v) => p.onSetting("sidebar-lyrics", v), "Текущая и следующие строки под обложкой"),
+ 
+ 			h("div", { className: "lx-pop__divider" }),
+-			h("p", { className: "lx-pop__title" }, "Background"),
+-			selectRow("Style", s["bg-style"], LXSettings.BG_STYLES, bg("bg-style")),
+-			s["bg-style"] === "artwork" ? rangeRow("Blur strength", s["bg-blur"], (v) => p.onBgLive("bg-blur", v), bg("bg-blur")) : null,
+-			rangeRow("Background dim", s["bg-dim"], (v) => p.onBgLive("bg-dim", v), bg("bg-dim")),
+-			selectRow("Animation", s["bg-anim"], LXSettings.ANIM_LEVELS, bg("bg-anim")),
+-			switchRow("Auto-hide controls", s.autohide, (v) => p.onSetting("autohide", v)),
++			h("p", { className: "lx-pop__title" }, "Фон"),
++			selectRow("Стиль", s["bg-style"], LXSettings.BG_STYLES, bg("bg-style")),
++			s["bg-style"] === "artwork" ? rangeRow("Размытие", s["bg-blur"], (v) => p.onBgLive("bg-blur", v), bg("bg-blur")) : null,
++			rangeRow("Затемнение фона", s["bg-dim"], (v) => p.onBgLive("bg-dim", v), bg("bg-dim")),
++			selectRow("Анимация", s["bg-anim"], LXSettings.ANIM_LEVELS, bg("bg-anim")),
++			switchRow("Скрывать кнопки автоматически", s.autohide, (v) => p.onSetting("autohide", v)),
+ 
+ 			h("div", { className: "lx-pop__divider" }),
+-			h("p", { className: "lx-pop__title" }, "Visualizer"),
+-			switchRow("Fullscreen visualizer", s.visualizer, (v) => p.onSetting("visualizer", v), "Audio-reactive orb, fullscreen only"),
+-			s.visualizer ? selectRow("Intensity", s["viz-intensity"], LXSettings.VIZ_LEVELS, bg("viz-intensity")) : null,
+-			s.visualizer ? selectRow("Shockwave sync", s["viz-pulse"], LXSettings.VIZ_PULSE_MODES, bg("viz-pulse")) : null,
++			h("p", { className: "lx-pop__title" }, "Визуализатор"),
++			switchRow("Полноэкранный визуализатор", s.visualizer, (v) => p.onSetting("visualizer", v), "Реакция на звук в полном экране"),
++			s.visualizer ? selectRow("Интенсивность", s["viz-intensity"], LXSettings.VIZ_LEVELS, bg("viz-intensity")) : null,
++			s.visualizer ? selectRow("Синхронизация импульса", s["viz-pulse"], LXSettings.VIZ_PULSE_MODES, bg("viz-pulse")) : null,
+ 			s.visualizer && s["viz-pulse"] === "bass"
+ 				? selectRow(
+-						"Audio input",
++						"Аудиовход",
+ 						s["viz-input"],
+-						[["", "Auto (loopback if found)"]].concat(d.viz && d.viz.devices ? d.viz.devices : []),
++						[["", "Авто (loopback, если найден)"]].concat(d.viz && d.viz.devices ? d.viz.devices : []),
+ 						bg("viz-input")
+ 					)
+ 				: null,
+@@ -190,9 +191,9 @@ const LXUi = (() => {
+ 
+ 			h("div", { className: "lx-pop__divider" }),
+ 			d.source
+-				? h("p", { className: "lx-pop__meta" }, "Lyrics: " + d.source + (SYNC_LABEL[d.sync] ? " · " + SYNC_LABEL[d.sync] : ""))
++				? h("p", { className: "lx-pop__meta" }, "Текст: " + d.source + (SYNC_LABEL[d.sync] ? " · " + SYNC_LABEL[d.sync] : ""))
+ 				: null,
+-			h("button", { type: "button", className: "lx-pop__action", onClick: p.onReload }, "Re-fetch lyrics")
++			h("button", { type: "button", className: "lx-pop__action", onClick: p.onReload }, "Перезагрузить текст")
+ 		);
+ 	}
+ 
+@@ -204,24 +205,24 @@ const LXUi = (() => {
+ 				className: "lx-controls" + (props.visible ? "" : " lx-controls--hidden"),
+ 				onMouseEnter: props.onInteract,
+ 			},
+-			iconButton("translate", s["translate-enabled"] ? "Turn translation off" : "Turn translation on", props.onToggleTranslate, {
++			iconButton("translate", s["translate-enabled"] ? "Выключить перевод" : "Включить перевод", props.onToggleTranslate, {
+ 				toggle: true,
+ 				active: s["translate-enabled"],
+ 				busy: !!props.busy,
+ 			}),
+-			iconButton("focus", s["focus-mode"] ? "Exit Focus Mode" : "Focus Mode", props.onToggleFocus, {
++			iconButton("focus", s["focus-mode"] ? "Выйти из режима фокуса" : "Режим фокуса", props.onToggleFocus, {
+ 				toggle: true,
+ 				active: s["focus-mode"],
+ 			}),
+-			props.canShare ? iconButton("share", "Share a lyric card", props.onShare) : null,
+-			iconButton(props.immersive ? "collapse" : "expand", props.immersive ? "Exit fullscreen" : "Fullscreen", props.onImmersive, {
++			props.canShare ? iconButton("share", "Поделиться карточкой текста", props.onShare) : null,
++			iconButton(props.immersive ? "collapse" : "expand", props.immersive ? "Выйти из полного экрана" : "На весь экран", props.onImmersive, {
+ 				toggle: true,
+ 				active: props.immersive,
+ 			}),
+ 			h(
+ 				"div",
+ 				{ className: "lx-controls__menu" },
+-				iconButton("gear", "Settings", props.onToggleMenu, { toggle: true, active: props.menuOpen }),
++				iconButton("gear", "Настройки", props.onToggleMenu, { toggle: true, active: props.menuOpen }),
+ 				settingsPopover({
+ 					open: props.menuOpen,
+ 					settings: s,
+@@ -259,11 +260,11 @@ const LXUi = (() => {
+ 	/* ------------------------------------------------------------- screens  */
+ 
+ 	const MESSAGES = {
+-		loading: { title: "Finding the words…", body: "Checking the lyric providers for this track." },
+-		none: { title: "No lyrics for this one", body: "None of the providers have lyrics for this track yet." },
+-		instrumental: { title: "Instrumental", body: "This track has no words — just enjoy it." },
+-		unsupported: { title: "Lyrics aren’t available here", body: "Podcasts, local files and ads don’t carry lyric data." },
+-		error: { title: "Something went wrong", body: "The lyrics view hit an error. Switching tracks usually clears it." },
++		loading: { title: "Поиск текста…", body: "Проверяются источники текста для этого трека." },
++		none: { title: "Текст не найден", body: "Пока ни один источник не вернул текст для этого трека." },
++		instrumental: { title: "Инструментал", body: "В этом треке нет слов." },
++		unsupported: { title: "Тексты здесь недоступны", body: "Для подкастов, рекламы и неподдерживаемых записей тексты не загружаются." },
++		error: { title: "Что-то пошло не так", body: "Произошла ошибка при показе текста. Переключение трека обычно помогает." },
+ 	};
+ 
+ 	function stateScreen(kind, detail) {

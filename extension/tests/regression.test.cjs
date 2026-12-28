@@ -580,3 +580,96 @@ test('wave unregister clears broken local mapping and rolls back transient auto-
   assert.equal(waveHistoryIndex, 0);
   assert.equal(queuedWaveUris[0], nextUri);
 }, true));
+
+test('wave cold-start uses followed artists on empty Spotify account', () => run(async () => {
+  const empty = async () => [];
+  fetchStratifiedLibraryTracks = fetchUserTopTracks = fetchMoodAndPersonalMixTracks = empty;
+  fetchRecentTracks = empty;
+  pickDiverseSeeds = () => [];
+  logWave = () => {};
+  Spicetify.Platform.LibraryAPI = {
+    getArtists: async () => ({ items: [{ uri: 'spotify:artist:1111111111111111111111' }] }),
+  };
+  Spicetify.CosmosAsync = {
+    get: async (url) => {
+      if (url.includes('/top-tracks')) {
+        return {
+          tracks: [
+            {
+              uri: 'spotify:track:aaaaaaaaaaaaaaaaaaaaaa',
+              name: 'Cold Track',
+              artists: [{ name: 'ArtistA', uri: 'spotify:artist:1111111111111111111111' }],
+              duration_ms: 180000,
+              is_playable: true,
+            },
+          ],
+        };
+      }
+      return {};
+    },
+  };
+  const pool = await buildCandidatePool(true);
+  assert.ok(pool.length >= 1);
+  assert.equal(pool[0].uri, 'spotify:track:aaaaaaaaaaaaaaaaaaaaaa');
+  assert.equal(pool[0].inLibrary, false);
+}, true));
+
+test('wave cold-start falls back to persisted taste and general search on empty account', () => run(async () => {
+  const empty = async () => [];
+  fetchStratifiedLibraryTracks = fetchUserTopTracks = fetchMoodAndPersonalMixTracks = empty;
+  fetchRecentTracks = empty;
+  fetchFollowedArtistUris = empty;
+  pickDiverseSeeds = () => [];
+  logWave = () => {};
+  waveState.language = 'ru';
+  waveState.mood = 'calm';
+  waveState.liked_artists = { 'myartist': 5 };
+  waveState.recent_uris = [];
+  const queries = [];
+  Spicetify.CosmosAsync = {
+    get: async (url) => {
+      if (url.includes('/v1/search')) {
+        const q = new URL(url).searchParams.get('q') || '';
+        queries.push(q);
+        return {
+          tracks: {
+            items: [
+              {
+                uri: 'spotify:track:s' + queries.length + '11111111111111111111',
+                name: 'Песня ' + queries.length,
+                artists: [{ name: 'Артист ' + queries.length }],
+                duration_ms: 180000,
+                is_playable: true,
+              },
+            ],
+          },
+        };
+      }
+      return {};
+    },
+  };
+  const pool = await buildCandidatePool(true);
+  assert.ok(pool.length >= 2);
+  assert.ok(pool.every((t) => t.inLibrary === false));
+  assert.ok(queries.some((q) => q === 'myartist'));
+  assert.ok(queries.some((q) => q.includes('спокойная')));
+  const batch = rankAndPickBatch(pool, 2);
+  assert.equal(batch.length, 2);
+}, true));
+
+test('extractTrackMeta returns null for video items', () => run(() => {
+  assert.equal(
+    extractTrackMeta({ uri: 'spotify:track:1111111111111111111111', mediaType: 'video', name: 'Clip', artists: [{ name: 'A' }] }),
+    null
+  );
+  assert.equal(
+    extractTrackMeta({ uri: 'spotify:track:1111111111111111111111', metadata: { media_type: 'video', title: 'Clip', artist_name: 'A' } }),
+    null
+  );
+  assert.equal(
+    extractTrackMeta({ uri: 'spotify:track:1111111111111111111111', metadata: { is_music_video: 'true', title: 'Clip', artist_name: 'A' } }),
+    null
+  );
+  const audio = extractTrackMeta({ uri: 'spotify:track:1111111111111111111111', name: 'Song', artists: [{ name: 'A' }] });
+  assert.equal(audio && audio.title, 'Song');
+}));

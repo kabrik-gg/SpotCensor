@@ -6,6 +6,18 @@
             return null;
         }
         const meta = track.metadata || {};
+        const mediaType = String(
+            item.mediaType || track.mediaType || meta.media_type || meta["media.type"] || ""
+        ).toLowerCase();
+        const isVideo =
+            mediaType === "video" ||
+            item.type === "video" ||
+            track.type === "video" ||
+            meta.is_music_video === "true" ||
+            meta.is_music_video === true;
+        if (isVideo) {
+            return null;
+        }
         const title = track.name || meta.title || "";
         let artists = [];
         if (Array.isArray(track.artists) && track.artists.length > 0) {

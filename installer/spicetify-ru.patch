@@ -1,0 +1,134 @@
+# SpotCensor Russian UI patch for Spicetify CLI jsHelper (v2.46.7).
+# Modified date: 2026-12-28.
+# Purpose: translate Experimental features and Home config menus and controls to Russian.
+
+diff --git a/jsHelper/expFeatures.js b/jsHelper/expFeatures.js
+index 2012562..4493960 100644
+--- a/jsHelper/expFeatures.js
++++ b/jsHelper/expFeatures.js
+@@ -127,7 +127,7 @@
+ 
+   const notice = document.createElement("div");
+   notice.classList.add("notice");
+-  notice.innerText = "Waiting for Spotify to finish loading...";
++  notice.innerText = "Ожидание завершения загрузки Spotify...";
+   content.appendChild(notice);
+ 
+   (function waitForRemoteConfigResolver() {
+@@ -187,7 +187,7 @@
+     (async function waitForResolver() {
+       if (!Spicetify.RemoteConfigResolver && !Spicetify.Platform?.RemoteConfigDebugAPI) {
+         isFallback = true;
+-        notice.innerText = "⚠️ Using fallback mode. Some features may not work.";
++        notice.innerText = "Запасной режим: часть функций может не работать.";
+         setTimeout(waitForResolver, 500);
+         return;
+       }
+@@ -236,6 +236,19 @@
+       return container;
+     }
+ 
++    function formatEnumOption(option) {
++      const labels = {
++        default: "По умолчанию",
++        control: "По умолчанию (control)",
++        enabled: "Включено",
++        disabled: "Выключено",
++        on: "Вкл",
++        off: "Выкл",
++      };
++      const key = String(option || "").toLowerCase();
++      return Object.prototype.hasOwnProperty.call(labels, key) ? labels[key] : option;
++    }
++
+     function createDropdown(name, desc, defaultVal, options) {
+       const container = document.createElement("div");
+       container.classList.add("setting-row");
+@@ -244,7 +257,7 @@
+ <label class="col description">${desc}</label>
+ <div class="col action">
+ <select class="dropdown main-dropDown-dropDown">
+-    ${options.map((option) => `<option value="${option}">${option}</option>`).join("")}
++    ${options.map((option) => `<option value="${option}">${formatEnumOption(option)}</option>`).join("")}
+ </select>
+ </div>`;
+       const dropdown = container.querySelector("select");
+@@ -266,7 +279,7 @@
+ <svg height="16" width="16" viewBox="0 0 16 16" fill="currentColor">
+ ${Spicetify.SVGIcons.search}
+ </svg>
+-<input type="text" class="search" placeholder="Search for a feature">
++<input type="text" class="search" placeholder="Поиск функции">
+ </div>
+ </div>`;
+     const search = searchBar.querySelector("input.search");
+@@ -284,9 +297,9 @@ ${Spicetify.SVGIcons.search}
+     resetButton.classList.add("setting-row");
+     resetButton.id = "reset";
+     resetButton.innerHTML += `
+-					<label class="col description">Clear all cached features and preferences</label>
++					<label class="col description">Сбросить все сохранённые функции и настройки</label>
+ 					<div class="col action">
+-						<button class="reset">Reset</button>
++						<button class="reset">Сбросить</button>
+ 					</div>`;
+     const resetBtn = resetButton.querySelector("button.reset");
+     resetBtn.onclick = () => {
+@@ -322,11 +335,11 @@ ${Spicetify.SVGIcons.search}
+   await new Promise((res) => Spicetify.Events.webpackLoaded.on(res));
+ 
+   new Spicetify.Menu.Item(
+-    "Experimental features",
++    "Экспериментальные функции",
+     false,
+     () => {
+       Spicetify.PopupModal.display({
+-        title: "Experimental features",
++        title: "Экспериментальные функции",
+         content,
+         isLarge: true,
+       });
+diff --git a/jsHelper/homeConfig.js b/jsHelper/homeConfig.js
+index 9443872..4c5cec9 100644
+--- a/jsHelper/homeConfig.js
++++ b/jsHelper/homeConfig.js
+@@ -48,9 +48,9 @@ SpicetifyHomeConfig = {};
+   };
+ 
+   const up = document.createElement("button");
+-  up.innerText = "Up";
++  up.innerText = "Выше";
+   const down = document.createElement("button");
+-  down.innerText = "Down";
++  down.innerText = "Ниже";
+   const lower = document.createElement("button");
+   const stick = document.createElement("button");
+   const sectionStyle = document.createElement("style");
+@@ -73,6 +73,7 @@ SpicetifyHomeConfig = {};
+ }
+ #spicetify-home-config button {
+     min-width: 60px;
++    padding: 0 10px;
+     height: 40px;
+     border-radius: 3px;
+     background-color: var(--spice-main);
+@@ -173,8 +174,8 @@ SpicetifyHomeConfig = {};
+       down.disabled = !status || neighborStatus(1) !== status;
+       up.onclick = () => onSwap(el, -1);
+       down.onclick = () => onSwap(el, 1);
+-      stick.innerText = status === STICKY ? "Unstick" : "Stick";
+-      lower.innerText = status === LOWERED ? "Unlower" : "Lower";
++      stick.innerText = status === STICKY ? "Открепить" : "Закрепить";
++      lower.innerText = status === LOWERED ? "Вернуть" : "Опустить";
+       lower.onclick = () => onChangeStatus(el, LOWERED);
+       stick.onclick = () => onChangeStatus(el, STICKY);
+       el.prepend(container);
+@@ -192,7 +193,7 @@ SpicetifyHomeConfig = {};
+   await new Promise((res) => Spicetify.Events.webpackLoaded.on(res));
+ 
+   SpicetifyHomeConfig.menu = new Spicetify.Menu.Item(
+-    "Home config",
++    "Настройка главной",
+     false,
+     (self) => {
+       self.setState(!self.isEnabled);
